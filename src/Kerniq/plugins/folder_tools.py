@@ -86,16 +86,26 @@ def preview_plugin_tools(plugin_path: Path):
         return []
     block = raw.get("plugin") if isinstance(raw.get("plugin"), dict) else raw
     plugin_id = str((block or {}).get("plugin_id") or path.name)
-    module_name = f"Kerniq_plugin_{path.name}_tools_preview"
-    spec = importlib.util.spec_from_file_location(module_name, init)
-    if spec is None or spec.loader is None:
-        return []
-    module = importlib.util.module_from_spec(spec)
-    try:
-        spec.loader.exec_module(module)
-    except Exception:
-        logger.exception("Plugin tool preview failed: %s", path)
-        return []
+    
+    # Use the same module name as register_folder_tools to ensure relative imports work
+    module_name = f"Kerniq_plugin_{path.name}_tools"
+    
+    # Skip if already loaded to avoid conflicts with session_trace import hook
+    if module_name in sys.modules:
+        module = sys.modules[module_name]
+    else:
+        spec = importlib.util.spec_from_file_location(module_name, init)
+        if spec is None or spec.loader is None:
+            return []
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        try:
+            spec.loader.exec_module(module)
+        except Exception:
+            logger.exception("Plugin tool preview failed: %s", path)
+            if module_name in sys.modules:
+                del sys.modules[module_name]
+            return []
     factory = getattr(module, "create_tools", None)
     if not callable(factory):
         return []

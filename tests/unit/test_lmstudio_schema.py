@@ -64,7 +64,7 @@ def test_host_freedom_keeps_host_programs(tmp_path, monkeypatch):
 def test_compact_memory_is_in_the_system_prompt_and_keeps_the_setting():
     import importlib.util
 
-    path = Path(__file__).resolve().parents[2] / "plugins" / "context_compact" / "main.py"
+    path = Path(__file__).resolve().parents[2] / "optional" / "base" / "context_compact" / "main.py"
     spec = importlib.util.spec_from_file_location("context_compact_fix", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -80,10 +80,10 @@ def test_compact_memory_is_in_the_system_prompt_and_keeps_the_setting():
     ]
     out = plugin.compact(messages, summary="Kept the edit to main.py and the race.")
     assert out[0].role == MessageRole.SYSTEM
-    assert "Kept the edit to main.py" in out[0].content
     assert out[0].content.startswith("You are Kerniq.")
-    body = [m for m in out if m.role != MessageRole.SYSTEM]
-    assert len(body) == 3
-    assert body[0].content == "original request"
-    assert "edited plugins/web_ui/main.py" not in "\n".join(m.content for m in body)
+    assert "Kept the edit to main.py" in out[0].content
     assert "race" in out[0].content
+    users = [m for m in out if m.role == MessageRole.USER]
+    assert users[-1].content == "tail-b"
+    body = "\n".join(m.content for m in out if m.role != MessageRole.SYSTEM)
+    assert "edited plugins/web_ui/main.py" not in body

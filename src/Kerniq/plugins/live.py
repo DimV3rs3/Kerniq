@@ -32,6 +32,12 @@ def _snapshot() -> list[object]:
         return list(_plugins.values())
 
 
+def get_plugin(plugin_id: str) -> object | None:
+    """The loaded plugin instance for ``plugin_id``, if any."""
+    with _lock:
+        return _plugins.get(str(plugin_id))
+
+
 def model_system_notes(mode: str) -> str:
     """Text from loaded plugins, appended after Kerniq's own prompt."""
     parts: list[str] = []

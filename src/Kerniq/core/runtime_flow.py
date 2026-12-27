@@ -272,11 +272,13 @@ async def route_mode(provider, task: str, *, compose_plan: bool) -> str:
     """
     if not compose_plan:
         return "act"
+    from Kerniq.core.agent import stamp_current_date
+
     request = ModelRequest(
         messages=[
             Message(
                 role=MessageRole.SYSTEM,
-                content=(
+                content=stamp_current_date(
                     "You route one user request. You may think first. "
                     "The last line of your answer must be a single word: PLAN or ACT. "
                     "ACT if the user wants an answer, a review, a bug list, an explanation, "
@@ -324,12 +326,14 @@ def side_task_text(text: str, limit: int = 16000) -> str:
 
 def chat_title_request(text: str) -> ModelRequest:
     """One short naming call. No token cap, so a thinking model can finish."""
+    from Kerniq.core.agent import stamp_current_date
+
     body = side_task_text(text) or "New chat"
     return ModelRequest(
         messages=[
             Message(
                 role=MessageRole.SYSTEM,
-                content=(
+                content=stamp_current_date(
                     "Name this chat. You may think first. "
                     "The last line must be the title alone: at most four words, no quotes. "
                     "Name what the user wants, not the first words of the message."

@@ -1,7 +1,7 @@
 """Open Source AI Agent Platform."""
 
-__version__ = "0.1.10"
-__build__ = 7
+__version__ = "0.2.1"
+__build__ = 20
 
 
 def _quiet_windows() -> None:

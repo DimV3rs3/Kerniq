@@ -8,6 +8,7 @@ from pathlib import Path
 from Kerniq.security.roots import ensure_view, prune_nested_view, resolve_virtual
 from Kerniq.tools.filesystem import FileSystemTools
 from Kerniq.tools.registry import ToolRegistry
+from link_helpers import is_link, make_link
 
 
 def test_view_links_the_real_folders_and_drops_a_nested_copy(tmp_path):
@@ -16,13 +17,13 @@ def test_view_links_the_real_folders_and_drops_a_nested_copy(tmp_path):
     (workspace / "src" / "main.py").write_text("print(1)\n", encoding="utf-8")
     nested = workspace / ".kerniq-view"
     nested.mkdir()
-    (nested / "workspace").symlink_to(workspace, target_is_directory=True)
-    (nested / "attachments").symlink_to(workspace, target_is_directory=True)
+    make_link(nested / "workspace", workspace)
+    make_link(nested / "attachments", workspace)
     view = ensure_view(workspace)
     assert not nested.exists()
     assert view != workspace
     assert not str(view.resolve()).startswith(str(workspace.resolve()) + "/")
-    assert (view / "workspace").is_symlink()
+    assert is_link(view / "workspace")
     assert (view / "workspace").resolve() == workspace.resolve()
     assert (view / "attachments").resolve() == (workspace / "attachments").resolve()
     assert (view / "downloads").resolve() == (workspace / ".downloads").resolve()

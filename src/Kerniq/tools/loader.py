@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import logging
 import pkgutil
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Type
 
@@ -73,6 +74,9 @@ def discover_pack_classes(extra_dirs: Optional[Sequence[Path]] = None) -> List[T
                 if not spec or not spec.loader:
                     continue
                 mod = importlib.util.module_from_spec(spec)
+                # dataclasses resolve ``cls.__module__`` through sys.modules, so
+                # register the module before exec.
+                sys.modules[spec.name] = mod
                 spec.loader.exec_module(mod)
                 cls = getattr(mod, "Pack", None)
                 if cls and isinstance(cls, type) and issubclass(cls, ToolPack):

@@ -7,6 +7,7 @@ import logging
 import re
 import socket
 from html import unescape
+from html.parser import HTMLParser as _HTMLParser
 from typing import Any, Dict, List, Optional
 
 # Absolute ban on urllib – implement minimal query encoding ourselves.
@@ -60,6 +61,220 @@ def blocked_fetch_url(url: str) -> str:
     return ""
 
 
+def denied_public_url(url: str) -> str:
+    """Private targets and the site filter. Empty means the address may be read."""
+    local = blocked_fetch_url(url)
+    if local:
+        return local
+    from Kerniq.tools.site_filter import denied_reason
+
+    return denied_reason(url)
+
+
+_DROP_TAGS = {
+    "script", "style", "noscript", "svg", "canvas", "iframe",
+    "object", "embed", "template",
+}
+_BREAK_TAGS = {
+    "p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6",
+    "section", "article", "header", "footer", "blockquote", "pre", "table", "hr",
+}
+_AD_TOKEN = re.compile(
+    r"(?:^|[^a-z0-9])(?:"
+    r"ads?|advert(?:isement|s)?|sponsored?|sponsorship|"
+    r"ad[-_](?:slot|unit|box|wrap|wrapper|container|banner|block|sense|label|iframe)|"
+    r"google[-_]?ads?|adsense|doubleclick|taboola|outbrain|"
+    r"cookie[-_](?:banner|consent|notice|popup|bar)|"
+    r"gdpr|consent[-_](?:banner|popup)|newsletter[-_](?:popup|modal)|"
+    r"promo[-_](?:banner|bar)|social[-_]?share"
+    r")(?:[^a-z0-9]|$)",
+    re.I,
+)
+_SKIP_IMAGE = re.compile(
+    r"pixel|tracker|spacer|1x1|favicon|sprite|emoji|badge|icon|avatar|logo|ads?|advert|doubleclick|adservice",
+    re.I,
+)
+_RAW_CAP = 4_000_000
+_PAGE_IMAGES = 3
+
+
+def _attr_map(attrs) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for key, value in attrs or []:
+        if key:
+            out[str(key).lower()] = "" if value is None else str(value)
+    return out
+
+
+def _looks_like_ad(tag: str, attrs: Dict[str, str]) -> bool:
+    if tag in {"ins"}:
+        return True
+    blob = " ".join([
+        tag,
+        attrs.get("id", ""),
+        attrs.get("class", ""),
+        attrs.get("role", ""),
+        attrs.get("aria-label", ""),
+        attrs.get("data-ad", ""),
+        attrs.get("data-ad-client", ""),
+        attrs.get("data-ad-slot", ""),
+    ])
+    if attrs.get("data-ad-client") or attrs.get("data-ad-slot") or "data-ad" in attrs:
+        return True
+    return _AD_TOKEN.search(blob) is not None
+
+
+def _abs_url(base: str, src: str) -> str:
+    raw = (src or "").strip().strip("\"'")
+    if not raw or raw.startswith(("#", "data:", "javascript:", "blob:", "mailto:")):
+        return ""
+    if raw.startswith("//"):
+        scheme = "https" if (base or "").startswith("https") else "http"
+        return scheme + ":" + raw
+    if raw.startswith("http://") or raw.startswith("https://"):
+        return raw
+    if not base:
+        return ""
+    root = base.split("#", 1)[0].split("?", 1)[0]
+    if raw.startswith("/"):
+        host = root.split("://", 1)[-1].split("/", 1)[0]
+        scheme = root.split("://", 1)[0] if "://" in root else "https"
+        return scheme + "://" + host + raw
+    folder = root.rsplit("/", 1)[0] if "/" in root.split("://", 1)[-1] else root
+    return folder + "/" + raw.lstrip("./")
+
+
+def _image_candidate(base: str, src: str, attrs: Dict[str, str] | None = None) -> str:
+    url = _abs_url(base, src)
+    if not url or _SKIP_IMAGE.search(url):
+        return ""
+    attrs = attrs or {}
+    for key in ("width", "height"):
+        raw = (attrs.get(key) or "").strip().rstrip("px")
+        if raw.isdigit() and int(raw) <= 40:
+            return ""
+    return url
+
+
+class PageText(_HTMLParser):
+    """Drop scripts, styles, and (optionally) ad blocks. Keep readable text."""
+
+    def __init__(self, *, strip_ads: bool, page_url: str):
+        super().__init__(convert_charrefs=True)
+        self.strip_ads = strip_ads
+        self.page_url = page_url
+        self.skip = 0
+        self.ad = 0
+        self._title = False
+        self.title_parts: List[str] = []
+        self.parts: List[str] = []
+        self.images: List[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        self._open(tag, attrs, close=False)
+
+    def handle_startendtag(self, tag, attrs):
+        self._open(tag, attrs, close=True)
+
+    def _open(self, tag, attrs, close: bool):
+        tag = (tag or "").lower()
+        fields = _attr_map(attrs)
+        if tag == "meta":
+            prop = (fields.get("property") or fields.get("name") or "").lower()
+            if prop in {"og:image", "twitter:image"}:
+                url = _image_candidate(self.page_url, fields.get("content") or "")
+                if url and url not in self.images:
+                    self.images.insert(0, url)
+            return
+        if tag == "link":
+            return
+        if tag in _DROP_TAGS:
+            if not close:
+                self.skip += 1
+            return
+        if self.skip:
+            return
+        if tag == "img" or tag == "source":
+            src = fields.get("src") or ""
+            if not src and fields.get("srcset"):
+                src = fields["srcset"].split(",")[0].strip().split(" ")[0]
+            url = _image_candidate(self.page_url, src, fields)
+            if url and url not in self.images:
+                self.images.append(url)
+            return
+        if tag == "title":
+            self._title = True
+            return
+        if self.strip_ads and (self.ad or _looks_like_ad(tag, fields)):
+            if not close:
+                self.ad += 1
+            return
+        if tag in _BREAK_TAGS:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        tag = (tag or "").lower()
+        if tag in _DROP_TAGS and self.skip:
+            self.skip -= 1
+            return
+        if tag == "title":
+            self._title = False
+            return
+        if self.ad and tag not in _DROP_TAGS:
+            self.ad = max(0, self.ad - 1)
+            if tag in _BREAK_TAGS:
+                self.parts.append("\n")
+            return
+        if tag in _BREAK_TAGS:
+            self.parts.append("\n")
+
+    def handle_data(self, data):
+        if self.skip or self.ad or not data:
+            return
+        if self._title:
+            self.title_parts.append(data)
+            return
+        self.parts.append(data)
+
+    def handle_comment(self, data):
+        return
+
+    def result(self) -> str:
+        title = re.sub(r"\s+", " ", "".join(self.title_parts)).strip()
+        body = unescape("".join(self.parts)).replace("\xa0", " ")
+        lines = []
+        if title:
+            lines.append(title)
+        for line in body.splitlines():
+            line = re.sub(r"[ \t]+", " ", line).strip()
+            if line:
+                lines.append(line)
+        return "\n".join(lines)
+
+
+def clean_html(html: str, *, strip_ads: bool, page_url: str = "") -> tuple[str, List[str]]:
+    parser = PageText(strip_ads=strip_ads, page_url=page_url)
+    try:
+        parser.feed(html or "")
+        parser.close()
+    except Exception:
+        logger.exception("page clean failed")
+    return parser.result(), parser.images
+
+
+def clip_cleaned(text: str, limit: int) -> str:
+    """Cut the cleaned text. The limit is characters of that text, not of the HTML."""
+    cap = max(1, int(limit or 0))
+    body = text or ""
+    if len(body) <= cap:
+        return body
+    return body[:cap].rstrip() + "\n…[truncated]"
+
+
+def raw_download_cap(text_limit: int) -> int:
+    return min(_RAW_CAP, max(800_000, int(text_limit or 0) * 8))
+
+
 def _url_encode(s: str) -> str:
     """Minimal URL query encoding without urllib."""
     out = []
@@ -80,7 +295,22 @@ def _url_encode(s: str) -> str:
 
 
 class WebSearchTool(Tool):
-    def __init__(self):
+    _can_background = True
+
+    def __init__(
+        self,
+        *,
+        enabled: bool = True,
+        max_results: int = 5,
+        timeout: float = 20.0,
+        strip_ads: bool = True,
+        user_agent: str = "Kerniq/0.1 (web_search)",
+    ):
+        self.enabled = enabled
+        self.max_results = max_results
+        self.timeout = timeout
+        self.strip_ads = strip_ads
+        self.user_agent = user_agent
         self.cfg_collapsible = True
 
     @property
@@ -110,7 +340,14 @@ class WebSearchTool(Tool):
             title=self.name,
             fields=[
                 SettingField(key="max_results", label="Default max results", type=SettingType.INT, default=5, minimum=1, maximum=20),
-                SettingField(key="timeout", label="Timeout (sec)", type=SettingType.FLOAT, default=15.0, minimum=1, maximum=120),
+                SettingField(key="timeout", label="Timeout (sec)", type=SettingType.FLOAT, default=20.0, minimum=1, maximum=120),
+                SettingField(
+                    key="strip_ads",
+                    label="Strip ads",
+                    type=SettingType.BOOL,
+                    default=True,
+                    description="Drop sponsored results before the model sees them.",
+                ),
             ],
         )
 
@@ -121,21 +358,8 @@ class WebSearchTool(Tool):
             self.max_results = int(values["max_results"])
         if "timeout" in values:
             self.timeout = float(values["timeout"])
-
-    """Search the web via DuckDuckGo HTML endpoint and optional page fetch."""
-
-    def __init__(
-        self,
-        *,
-        enabled: bool = True,
-        max_results: int = 5,
-        timeout: float = 20.0,
-        user_agent: str = "AgentPlatform/0.1 (web_search)",
-    ):
-        self.enabled = enabled
-        self.max_results = max_results
-        self.timeout = timeout
-        self.user_agent = user_agent
+        if "strip_ads" in values:
+            self.strip_ads = bool(values["strip_ads"])
 
     @property
     def tool_id(self) -> str:
@@ -155,8 +379,10 @@ class WebSearchTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Search the internet for information. Returns titles, URLs and snippets. "
-            "Use when you need up-to-date facts, docs, or external knowledge."
+            "Search the web and return titles, URLs, and snippets. "
+            "Call this before you answer any fact that is not already in the chat or in a file you just read. "
+            "Then call fetch_url on the page you will rely on. A snippet is not the source. "
+            "Sponsored results are omitted unless Strip ads is turned off."
         )
 
     @property
@@ -237,6 +463,7 @@ class WebSearchTool(Tool):
             )
 
         results = self._parse_ddg_html(html, max_results)
+        results = [row for row in results if not denied_public_url(row.get("url") or "")]
         if not results:
             return ToolResult(
                 tool_call_id=call_id,
@@ -246,7 +473,7 @@ class WebSearchTool(Tool):
                 human_readable=f"No results found for: {query}",
             )
 
-        lines = [f"Search results for '{query}':"]
+        lines = [f"Search results for '{query}':", "Call fetch_url on the page you will use. A snippet is not the source."]
         for i, r in enumerate(results, 1):
             lines.append(f"{i}. {r['title']}")
             lines.append(f"   URL: {r['url']}")
@@ -269,6 +496,8 @@ class WebSearchTool(Tool):
             re.DOTALL | re.IGNORECASE,
         )
         for m in pattern.finditer(html):
+            if self._sponsored(html, m.start()):
+                continue
             href = unescape(m.group(1))
             title = re.sub(r"<[^>]+>", "", unescape(m.group(2))).strip()
             snippet = re.sub(r"<[^>]+>", "", unescape(m.group(3))).strip()
@@ -293,6 +522,8 @@ class WebSearchTool(Tool):
             re.DOTALL | re.IGNORECASE,
         )
         for m in simple.finditer(html):
+            if self._sponsored(html, m.start()):
+                continue
             href = unescape(m.group(1))
             title = re.sub(r"<[^>]+>", "", unescape(m.group(2))).strip()
             if "uddg=" in href:
@@ -304,6 +535,15 @@ class WebSearchTool(Tool):
             if len(results) >= limit:
                 break
         return results
+
+    def _sponsored(self, html: str, start: int) -> bool:
+        if not self.strip_ads:
+            return False
+        window = html[max(0, start - 400):start].lower()
+        closer = max(window.rfind("</div>"), window.rfind("</li>"), window.rfind("</article>"))
+        if closer >= 0:
+            window = window[closer + 1:]
+        return "result--ad" in window or "badge--ad" in window or "result__badge" in window
 
     @staticmethod
     def _pct_decode(s: str) -> str:
@@ -328,7 +568,13 @@ class WebSearchTool(Tool):
 
 
 class FetchUrlTool(Tool):
-    def __init__(self):
+    _can_background = True
+
+    def __init__(self, *, enabled: bool = True, timeout: float = 20.0, max_bytes: int = 100_000, strip_ads: bool = True):
+        self.enabled = enabled
+        self.timeout = timeout
+        self.max_bytes = max_bytes
+        self.strip_ads = strip_ads
         self.cfg_collapsible = True
 
     @property
@@ -358,7 +604,22 @@ class FetchUrlTool(Tool):
             title=self.name,
             fields=[
                 SettingField(key="timeout", label="Timeout (sec)", type=SettingType.FLOAT, default=20.0, minimum=1, maximum=120),
-                SettingField(key="max_bytes", label="Max download bytes", type=SettingType.INT, default=500000, minimum=1000, maximum=10_000_000),
+                SettingField(
+                    key="max_bytes",
+                    label="Max cleaned characters",
+                    type=SettingType.INT,
+                    default=100_000,
+                    minimum=1000,
+                    maximum=2_000_000,
+                    description="Counted on the cleaned page text, after HTML and ads are removed. Not on the raw HTML.",
+                ),
+                SettingField(
+                    key="strip_ads",
+                    label="Strip ads",
+                    type=SettingType.BOOL,
+                    default=True,
+                    description="Remove advertisement, sponsor, and cookie-banner blocks before the model sees the page. Turn off to keep them.",
+                ),
             ],
         )
 
@@ -369,13 +630,8 @@ class FetchUrlTool(Tool):
             self.timeout = float(values["timeout"])
         if "max_bytes" in values:
             self.max_bytes = int(values["max_bytes"])
-
-    """Fetch text content from a public URL (http/https)."""
-
-    def __init__(self, *, enabled: bool = True, timeout: float = 20.0, max_bytes: int = 100_000):
-        self.enabled = enabled
-        self.timeout = timeout
-        self.max_bytes = max_bytes
+        if "strip_ads" in values:
+            self.strip_ads = bool(values["strip_ads"])
 
     @property
     def tool_id(self) -> str:
@@ -394,7 +650,13 @@ class FetchUrlTool(Tool):
 
     @property
     def description(self) -> str:
-        return "Fetches text/HTML content from an http(s) URL for reading documentation or pages."
+        return (
+            "Fetch a public http(s) page and return cleaned text, not HTML. "
+            "Scripts, styles, and page metadata are removed. "
+            "Advertisement blocks are removed unless Strip ads is off. "
+            "The character limit applies to that cleaned text. "
+            "If you can see images, pictures from the page are attached with the result."
+        )
 
     @property
     def input_schema(self) -> Dict[str, Any]:
@@ -402,10 +664,68 @@ class FetchUrlTool(Tool):
             "type": "object",
             "properties": {
                 "url": {"type": "string"},
-                "max_bytes": {"type": "integer", "default": 100000},
+                "max_bytes": {
+                    "type": "integer",
+                    "description": "Max characters of cleaned text, not of the HTML.",
+                    "default": 100000,
+                },
             },
             "required": ["url"],
         }
+
+    def _wants_images(self, context: Any) -> bool:
+        meta = getattr(context, "metadata", None)
+        if isinstance(meta, dict):
+            return bool(meta.get("vision"))
+        if isinstance(context, dict):
+            return bool(context.get("vision"))
+        return False
+
+    async def _save_images(self, client, page_url: str, urls: List[str]) -> List[Dict[str, str]]:
+        import tempfile
+        from pathlib import Path
+
+        from Kerniq.models.vision import image_record, sniff_image
+
+        folder = Path(tempfile.gettempdir()) / "kerniq-page-images"
+        folder.mkdir(parents=True, exist_ok=True)
+        records: List[Dict[str, str]] = []
+        for src in urls:
+            if len(records) >= _PAGE_IMAGES:
+                break
+            if denied_public_url(src):
+                continue
+            try:
+                resp = await client.get(src, headers={"User-Agent": "Kerniq/0.1 (fetch_url)"})
+                resp.raise_for_status()
+                raw = resp.content
+            except Exception:
+                continue
+            if len(raw) < 800 or len(raw) > 1_500_000:
+                continue
+            mime = sniff_image(raw[:32])
+            if not mime:
+                continue
+            suffix = {
+                "image/png": ".png",
+                "image/jpeg": ".jpg",
+                "image/gif": ".gif",
+                "image/webp": ".webp",
+                "image/bmp": ".bmp",
+            }.get(mime, ".img")
+            dest = folder / f"page-{len(list(folder.glob('page-*'))) + 1}{suffix}"
+            index = 1
+            while dest.exists():
+                dest = folder / f"page-{index}{suffix}"
+                index += 1
+            try:
+                dest.write_bytes(raw)
+            except OSError:
+                continue
+            record = image_record(dest, folder)
+            if record:
+                records.append(record)
+        return records
 
     async def execute(self, arguments: Dict[str, Any], context: Any) -> ToolResult:
         call_id = arguments.get("tool_call_id", "unknown")
@@ -428,7 +748,7 @@ class FetchUrlTool(Tool):
                 human_readable="Only http(s) URLs are allowed",
                 error="VALIDATION",
             )
-        blocked = blocked_fetch_url(url)
+        blocked = denied_public_url(url)
         if blocked:
             return ToolResult(
                 tool_call_id=call_id,
@@ -438,40 +758,63 @@ class FetchUrlTool(Tool):
                 human_readable=blocked,
                 error="VALIDATION",
             )
-        max_bytes = int(arguments.get("max_bytes") or self.max_bytes)
+        text_limit = int(arguments.get("max_bytes") or self.max_bytes or 100_000)
         try:
             import httpx
 
             async def _reject_private(request):
-                reason = blocked_fetch_url(str(request.url))
+                reason = denied_public_url(str(request.url))
                 if reason:
                     raise PermissionError(reason)
 
+            raw_cap = raw_download_cap(text_limit)
             async with httpx.AsyncClient(
                 timeout=self.timeout,
                 follow_redirects=True,
                 event_hooks={"request": [_reject_private]},
             ) as client:
-                resp = await client.get(
+                chunks = []
+                total = 0
+                async with client.stream(
+                    "GET",
                     url,
-                    headers={"User-Agent": "AgentPlatform/0.1 (fetch_url)"},
-                )
-                resp.raise_for_status()
-                raw = resp.content[:max_bytes]
-                text = raw.decode(resp.encoding or "utf-8", errors="replace")
-                # Strip scripts/styles roughly
-                text = re.sub(r"(?is)<script[^>]*>.*?</script>", " ", text)
-                text = re.sub(r"(?is)<style[^>]*>.*?</style>", " ", text)
-                text = re.sub(r"(?is)<[^>]+>", " ", text)
-                text = re.sub(r"\s+", " ", text).strip()
-                if len(text) > max_bytes:
-                    text = text[:max_bytes] + "..."
+                    headers={"User-Agent": "Kerniq/0.1 (fetch_url)", "Accept": "text/html,application/xhtml+xml,text/plain,*/*"},
+                ) as resp:
+                    resp.raise_for_status()
+                    status = resp.status_code
+                    final_url = str(resp.url)
+                    ctype = (resp.headers.get("content-type") or "").lower()
+                    encoding = resp.encoding or "utf-8"
+                    async for chunk in resp.aiter_bytes():
+                        chunks.append(chunk)
+                        total += len(chunk)
+                        if total >= raw_cap:
+                            break
+                raw = b"".join(chunks)[:raw_cap]
+                page = raw.decode(encoding, errors="replace")
+                looks_html = "html" in ctype or "xml" in ctype or "<html" in page[:2000].lower() or "<body" in page[:4000].lower() or "<p" in page[:4000].lower() or "<script" in page[:4000].lower()
+                images: List[Dict[str, str]] = []
+                if looks_html:
+                    text, image_urls = clean_html(page, strip_ads=bool(self.strip_ads), page_url=final_url)
+                    if self._wants_images(context) and image_urls:
+                        images = await self._save_images(client, final_url, image_urls)
+                else:
+                    text = re.sub(r"\s+\n", "\n", page).strip()
+                text = clip_cleaned(text, text_limit)
+                note = f"Fetched {final_url} ({status}). Cleaned text, {len(text)} characters."
+                if self.strip_ads and looks_html:
+                    note += " Ads removed."
+                if images:
+                    note += f" {len(images)} image(s) attached for you to look at."
+                output = {"url": final_url, "status": status, "text": text, "chars": len(text)}
+                if images:
+                    output["images"] = images
                 return ToolResult(
                     tool_call_id=call_id,
                     tool_id=self.tool_id,
                     status="success",
-                    output={"url": url, "status": resp.status_code, "text": text[:5000]},
-                    human_readable=f"Fetched {url} ({resp.status_code}):\n{text[:4000]}",
+                    output=output,
+                    human_readable=note + "\n\n" + text,
                 )
         except Exception as e:
             return ToolResult(
@@ -523,6 +866,7 @@ def downloads_dir(workspace):
 
 
 class DownloadFileTool(Tool):
+    _can_background = True
     """Save a public file into .downloads. fetch_url only returns page text."""
 
     def __init__(self, workspace: str = ".", *, enabled: bool = True, timeout: float = 60.0, max_bytes: int = 50_000_000):
@@ -627,7 +971,7 @@ class DownloadFileTool(Tool):
                 human_readable="Only http(s) URLs are allowed",
                 error="VALIDATION",
             )
-        blocked = blocked_fetch_url(url)
+        blocked = denied_public_url(url)
         if blocked:
             return ToolResult(
                 tool_call_id=call_id,
@@ -642,7 +986,7 @@ class DownloadFileTool(Tool):
             import httpx
 
             async def _reject_private(request):
-                reason = blocked_fetch_url(str(request.url))
+                reason = denied_public_url(str(request.url))
                 if reason:
                     raise PermissionError(reason)
 

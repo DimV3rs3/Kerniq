@@ -182,6 +182,7 @@ async def _wait_command(process, timeout: float, context, started: float):
 
 
 class TerminalTools(Tool):
+    _can_background = True
     def __init__(self, workspace_root: Path, security_policy: SecurityPolicy):
         self._workspace_root = workspace_root
         self._security_policy = security_policy
@@ -204,7 +205,9 @@ class TerminalTools(Tool):
             "node, npm, and dotnet are the workspace language sandbox, not the copies installed on this computer. "
             "Do not use absolute paths, UNC paths, '..', sudo, or commands that inspect the host. "
             "To clone a Git repository, use git_clone. Do not clone with this shell. "
-            "On Windows this is PowerShell (not cmd). On Linux/macOS this is bash/sh."
+            "On Windows this is PowerShell (not cmd). On Linux/macOS this is bash/sh. "
+            "Pass background=true for a long command (a download, an install) and keep working. "
+            "Read the result later with background_jobs."
         )
 
     @property
@@ -548,6 +551,7 @@ def _git_env() -> dict:
 
 
 class GitCloneTool(Tool):
+    _can_background = True
     def __init__(self, workspace: str):
         self._workspace = Path(workspace)
 

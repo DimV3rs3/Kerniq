@@ -73,7 +73,7 @@ def test_parallel_tools_keep_result_order():
     tool = Tool()
     started = time.monotonic()
     stopped = asyncio.run(
-        orch._execute_parallel([(Call("echo", 1), tool), (Call("echo", 2), tool)], context)
+        orch._execute_parallel([(Call("echo", 1), tool, None), (Call("echo", 2), tool, None)], context)
     )
     elapsed = time.monotonic() - started
     assert stopped == ""

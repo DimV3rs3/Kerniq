@@ -80,11 +80,13 @@ def project_events(
     attachments: Optional[list] = None,
 ) -> list[dict]:
     """Rebuild chat messages from the durable event log."""
+    import time
     messages: list[dict] = [
         {
             "role": "user",
             "content": user_text or "",
             "attachments": list(attachments or []),
+            "timestamp": time.time(),
         }
     ]
     think_parts: list[str] = []
@@ -125,6 +127,7 @@ def project_events(
                     "stop_reason": event.get("stop_reason"),
                     "summary": event.get("summary") or "",
                     "args": event.get("args"),
+                    "timestamp": event.get("timestamp", time.time()),
                 }
             )
         elif kind == "file_op":

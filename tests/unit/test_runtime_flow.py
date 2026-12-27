@@ -300,6 +300,91 @@ def test_answer_without_a_todo_finishes_when_a_plan_is_not_required():
     assert not any(m.role.value == "user" and m.content != "прочитай проект и найди баги" for m in ctx.messages)
 
 
+def test_finished_reply_is_not_regenerated_when_search_is_offered():
+    """A finished answer with no tool call is the end, even without TASK_COMPLETED."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from Kerniq.interfaces.models import ModelResponse
+
+    calls = []
+
+    class Prov:
+        async def generate(self, request):
+            calls.append(request)
+            return ModelResponse(
+                messages=[Message(
+                    role=MessageRole.ASSISTANT,
+                    content="There is no SSH tool in the list.",
+                )],
+                finish_reason="stop",
+            )
+
+    orch = Orchestrator(
+        Prov(),
+        SimpleNamespace(
+            get_tools_for_model=lambda: [
+                {"type": "function", "function": {"name": "web_search"}},
+                {"type": "function", "function": {"name": "fetch_url"}},
+                {"type": "function", "function": {"name": "view_plugin_tools"}},
+            ],
+            list_tools=lambda: [],
+        ),
+    )
+    orch.compose_plan = True
+    orch.max_iterations = 6
+    ctx = TaskContext(task_id=uuid4(), session_id=uuid4(), goal="connect and read the system")
+    ctx.metadata["agent_mode"] = "act"
+    ctx.add_message(Message(role=MessageRole.USER, content="посмотри инструменты и подключись к серверу"))
+    result = asyncio.run(orch.run(ctx))
+    assert len(calls) == 1
+    assert "There is no SSH" in result
+    notes = " ".join((m.content or "") for m in ctx.messages)
+    assert "without web_search" not in notes
+
+
+def test_task_completed_ends_even_when_search_was_never_called():
+    import asyncio
+    from types import SimpleNamespace
+
+    from Kerniq.interfaces.models import ModelResponse
+
+    calls = []
+
+    class Prov:
+        async def generate(self, request):
+            calls.append(request)
+            return ModelResponse(
+                messages=[Message(
+                    role=MessageRole.ASSISTANT,
+                    content="Listed the tools.\nTASK_COMPLETED",
+                )],
+                finish_reason="stop",
+            )
+
+    orch = Orchestrator(
+        Prov(),
+        SimpleNamespace(
+            get_tools_for_model=lambda: [
+                {"type": "function", "function": {"name": "web_search"}},
+                {"type": "function", "function": {"name": "fetch_url"}},
+            ],
+            list_tools=lambda: [],
+        ),
+    )
+    orch.compose_plan = True
+    orch.max_iterations = 6
+    ctx = TaskContext(task_id=uuid4(), session_id=uuid4(), goal="connect and read the system")
+    ctx.metadata["agent_mode"] = "act"
+    ctx.metadata["plan"] = [{"id": "1", "title": "Find a connection", "status": "active"}]
+    ctx.add_message(Message(role=MessageRole.USER, content="посмотри инструменты"))
+    result = asyncio.run(orch.run(ctx))
+    assert len(calls) == 1
+    assert "Listed the tools" in result
+    assert ctx.metadata["plan"][0]["status"] == "failed"
+    assert not any("without web_search" in (m.content or "") for m in ctx.messages)
+
+
 def test_fetch_url_blocks_local_targets():
     from Kerniq.tools.packs.web.tools import blocked_fetch_url
 

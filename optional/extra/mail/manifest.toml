@@ -1,0 +1,20 @@
+# Kerniq plugin manifest - unified format (Kerniq 0.1.12+).
+# All Kerniq plugins are developed by DimVerse with Kerniq.
+
+
+plugin_id = "plugin_mail"
+name = "Mail"
+version = "1.0.3"
+api_version = "1.0"
+manifest_version = "1.0"
+entry_point = "main.PluginImpl"
+description = "Read, send, move, and delete mail on Gmail, Yandex, Mail.ru, iCloud, Outlook, and any IMAP mailbox."
+author = "DimVerse with Kerniq"
+license = "MIT"
+kerniq_version = ">=0.1.0"
+capabilities = ["tools"]
+permissions = []
+dependencies = []
+
+[tools]
+expose_to_agent = true

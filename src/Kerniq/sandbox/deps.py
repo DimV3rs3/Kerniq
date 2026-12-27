@@ -260,7 +260,7 @@ def _pip_install(python: str, specs: list[str]) -> bool:
     if result.returncode == 0:
         return True
     err = (result.stderr or "") + (result.stdout or "")
-    if "externally-managed" in err:
+    if "externally-managed" in err and os.environ.get("KERNIQ_BREAK_SYSTEM_PACKAGES") == "1":
         retry = hidden_run(
             [python, "-m", "pip", "install", "--break-system-packages", *specs],
             capture_output=True,

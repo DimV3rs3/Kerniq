@@ -13,11 +13,16 @@ import hashlib
 import hmac
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 
 _PREFIX = "enc:v1:"
 _KEY_NAME = ".settings.key"
+_SECRET_KEY = re.compile(
+    r"(^|_)(password|passwd|secret|token|api_key|apikey)($|_)",
+    re.IGNORECASE,
+)
 
 
 def _key_path(state_dir: Path | str) -> Path:
@@ -89,38 +94,68 @@ def decrypt_secret(state_dir: Path | str, stored: str) -> str:
         return ""
 
 
+def is_secret_key(key: str) -> bool:
+    """True for a password or token field. ``max_tokens`` is not a secret."""
+    return bool(_SECRET_KEY.search(str(key or "").replace("-", "_")))
+
+
+def seal_tree(state_dir: Path | str, value: Any) -> Any:
+    """Encrypt secret fields anywhere in a JSON-like value. Other fields stay."""
+    if isinstance(value, dict):
+        sealed: dict[str, Any] = {}
+        for key, item in value.items():
+            if is_secret_key(str(key)) and isinstance(item, str):
+                sealed[key] = encrypt_secret(state_dir, item)
+            else:
+                sealed[key] = seal_tree(state_dir, item)
+        return sealed
+    if isinstance(value, list):
+        return [seal_tree(state_dir, item) for item in value]
+    return value
+
+
+def open_tree(state_dir: Path | str, value: Any) -> Any:
+    """Decrypt secret fields. A value that is not sealed is returned as it is."""
+    if isinstance(value, dict):
+        opened: dict[str, Any] = {}
+        for key, item in value.items():
+            if is_secret_key(str(key)) and isinstance(item, str):
+                opened[key] = decrypt_secret(state_dir, item)
+            else:
+                opened[key] = open_tree(state_dir, item)
+        return opened
+    if isinstance(value, list):
+        return [open_tree(state_dir, item) for item in value]
+    return value
+
+
 def seal_settings(state_dir: Path | str, data: dict[str, Any]) -> dict[str, Any]:
-    api = data.get("api")
-    if not isinstance(api, dict):
+    if not isinstance(data, dict):
         return data
-    token = api.get("api_token")
-    if not isinstance(token, str) or not token or token.startswith(_PREFIX):
-        return data
-    sealed = dict(data)
-    sealed_api = dict(api)
-    sealed_api["api_token"] = encrypt_secret(state_dir, token)
-    sealed["api"] = sealed_api
-    return sealed
+    return seal_tree(state_dir, data)
 
 
 def open_settings(state_dir: Path | str, data: dict[str, Any]) -> dict[str, Any]:
-    api = data.get("api")
-    if not isinstance(api, dict):
+    if not isinstance(data, dict):
         return data
-    token = api.get("api_token")
-    if not isinstance(token, str) or not token.startswith(_PREFIX):
-        return data
-    opened = dict(data)
-    opened_api = dict(api)
-    opened_api["api_token"] = decrypt_secret(state_dir, token)
-    opened["api"] = opened_api
-    return opened
+    return open_tree(state_dir, data)
 
 
 def token_is_plaintext(data: dict[str, Any]) -> bool:
-    api = data.get("api") if isinstance(data, dict) else None
-    token = api.get("api_token") if isinstance(api, dict) else ""
-    return isinstance(token, str) and bool(token) and not token.startswith(_PREFIX)
+    return _has_plain_secret(data)
+
+
+def _has_plain_secret(value: Any) -> bool:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if is_secret_key(str(key)) and isinstance(item, str) and item and not item.startswith(_PREFIX):
+                return True
+            if _has_plain_secret(item):
+                return True
+        return False
+    if isinstance(value, list):
+        return any(_has_plain_secret(item) for item in value)
+    return False
 
 
 _SIG_NAME = "settings.json.sig"

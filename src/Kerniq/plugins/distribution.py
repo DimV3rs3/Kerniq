@@ -1,8 +1,13 @@
-"""Install, identify, and update plugins that are not part of the default kit.
+"""Install and update plugins.
 
-The default kit is what ships in this tree. Every other plugin is a folder
-with its own manifest. Kerniq does not import it by name. A folder is loaded
-only after it has been installed under ``plugins/``.
+Kerniq itself is the CLI and the MCP server. Plugins are folders with a
+manifest. They are not imported by name. A folder is loaded only after it
+has been placed under ``plugins/``.
+
+The four base plugins (Web UI, Plugin Manager, Skill Manager, Context
+Compact) ship in ``optional/base/`` and are copied into ``plugins/`` only
+when the user asks. Each one runs on its own. None of them is required,
+and any of them can be removed.
 """
 
 from __future__ import annotations
@@ -23,14 +28,18 @@ import httpx
 from Kerniq.devtools.update_check import is_newer
 
 ORIGIN_NAME = ".kerniq-origin.json"
-KIT_IDS = frozenset({
-    "plugin_plugin_manager",
-    "plugin_web_ui",
-    "plugin_context_compact",
-    "plugin_git_session",
-    "plugin_lang_sandbox",
-    "plugin_skill_manager",
-})
+# Nothing is sealed into the core. The name stays so older imports still load.
+KIT_IDS: frozenset[str] = frozenset()
+# Folder name under optional/base and under plugins/, then the manifest id.
+BASE_PLUGINS: tuple[tuple[str, str], ...] = (
+    ("web_ui", "plugin_web_ui"),
+    ("plugin_manager", "plugin_plugin_manager"),
+    ("skill_manager", "plugin_skill_manager"),
+    ("context_compact", "plugin_context_compact"),
+)
+BASE_IDS = frozenset(plugin_id for _folder, plugin_id in BASE_PLUGINS)
+FOLDER_BY_ID = {plugin_id: folder for folder, plugin_id in BASE_PLUGINS}
+ID_BY_FOLDER = {folder: plugin_id for folder, plugin_id in BASE_PLUGINS}
 # Canonical repositories. One probe asks for all of them. A plugin does not
 # name the others; this map lives in Kerniq.
 OFFICIAL_REPOS = {
@@ -43,6 +52,17 @@ OFFICIAL_REPOS = {
     "model-advisor": "DimV3rs3/Kerniq-model-advisor",
     "office": "DimV3rs3/Kerniq-office",
     "llm-benchmark": "DimV3rs3/Kerniq-llm-benchmark",
+    "computer_interaction": "DimV3rs3/Kerniq-computer-interaction",
+    "desktop_gui": "DimV3rs3/Kerniq-desktop-gui",
+    "enhanced_search": "DimV3rs3/Kerniq-enhanced-search",
+    "plugin_mail": "DimV3rs3/Kerniq-mail",
+    "multi_agent": "DimV3rs3/Kerniq-multi-agent",
+    "parser_manager": "DimV3rs3/Kerniq-parser-manager",
+    "plugin_github": "DimV3rs3/Kerniq-plugin-github",
+    "reverse_engineering": "DimV3rs3/Kerniq-reverse-engineering",
+    "session_trace": "DimV3rs3/Kerniq-session-trace",
+    "ssh_connector": "DimV3rs3/Kerniq-ssh-connector",
+    "telegram_integration": "DimV3rs3/Kerniq-telegram",
 }
 _GITHUB_API = "https://api.github.com"
 _DANGEROUS = [
@@ -60,18 +80,145 @@ _CRITICAL = {"use of eval()", "use of exec()", "pickle load"}
 
 
 def plugins_root(explicit: Path | None = None) -> Path:
+    """Directory plugins are installed into. An empty directory is valid."""
     if explicit is not None:
         return Path(explicit).resolve()
-    cwd = Path.cwd()
-    local = cwd / "plugins"
-    if local.is_dir():
-        return local.resolve()
-    here = Path(__file__).resolve()
-    for parent in here.parents:
-        cand = parent / "plugins"
-        if (cand / "plugin_manager" / "manifest.toml").is_file() or (cand / "web_ui" / "manifest.toml").is_file():
-            return cand.resolve()
-    return local.resolve()
+    try:
+        from Kerniq.devtools.paths import find_project_root
+
+        root = find_project_root()
+    except Exception:
+        root = None
+    if root is not None:
+        return (Path(root) / "plugins").resolve()
+    return (Path.cwd() / "plugins").resolve()
+
+
+def optional_base_dir(start: Path | None = None) -> Path | None:
+    """``optional/base`` next to this install, or None when it was not shipped."""
+    try:
+        from Kerniq.devtools.paths import find_project_root
+
+        root = find_project_root(start)
+    except Exception:
+        root = None
+    if root is None and start is not None:
+        candidate = Path(start)
+        if (candidate / "pyproject.toml").is_file():
+            root = candidate
+    if root is None:
+        return None
+    folder = Path(root) / "optional" / "base"
+    return folder if folder.is_dir() else None
+
+
+def folder_for_plugin(plugin_id: str, source: Path | None = None) -> str:
+    """Install folder. Base plugins keep their short names (``web_ui``, not the id)."""
+    preferred = FOLDER_BY_ID.get(plugin_id or "")
+    if preferred:
+        return preferred
+    if source is not None and source.name not in {"", ".", ".."} and not plugin_id:
+        return source.name
+    return plugin_id
+
+
+_BASE_ALIASES = {
+    "web": "web_ui",
+    "webui": "web_ui",
+    "ui": "web_ui",
+    "pluginmanager": "plugin_manager",
+    "plugins": "plugin_manager",
+    "skill": "skill_manager",
+    "skills": "skill_manager",
+    "compact": "context_compact",
+    "context": "context_compact",
+    "contextcompact": "context_compact",
+}
+
+
+def parse_base_selection(option: str | None, names: str | None = None) -> list[str]:
+    """Folder names for install option A (all four), B (named), or C (none)."""
+    folders = [folder for folder, _plugin_id in BASE_PLUGINS]
+    opt = (option or "C").strip().upper()
+    if opt == "A":
+        return list(folders)
+    if opt in {"", "C"}:
+        return []
+    if opt != "B":
+        raise ValueError(f"Unknown install option {option!r}. Use A, B, or C.")
+    chosen: list[str] = []
+    for token in (names or "").replace(",", " ").split():
+        key = token.strip().lower().replace("-", "_")
+        if key.isdigit():
+            index = int(key)
+            if 1 <= index <= len(folders):
+                folder = folders[index - 1]
+                if folder not in chosen:
+                    chosen.append(folder)
+            continue
+        key = _BASE_ALIASES.get(key, key)
+        if key in ID_BY_FOLDER and key not in chosen:
+            chosen.append(key)
+            continue
+        folder = FOLDER_BY_ID.get(key)
+        if folder and folder not in chosen:
+            chosen.append(folder)
+    return chosen
+
+
+def install_local_bases(
+    folders: list[str],
+    *,
+    plugins_dir: Path | None = None,
+    force: bool = False,
+    project: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Copy ``optional/base/<folder>`` into ``plugins/<folder>``.
+
+    A missing local copy falls back to the official GitHub repo. One plugin
+    failing does not stop the others. Folder names stay ``web_ui``,
+    ``plugin_manager``, ``skill_manager``, and ``context_compact``.
+    """
+    root = plugins_root(plugins_dir)
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return [{"ok": False, "error": f"Cannot create {root}: {exc}"}]
+    base = optional_base_dir(project)
+    results: list[dict[str, Any]] = []
+    for folder in folders:
+        plugin_id = ID_BY_FOLDER.get(folder, folder)
+        existing = _folder_for(plugin_id, root) or _folder_for(folder, root)
+        if existing is not None and not force:
+            results.append({
+                "ok": True,
+                "skipped": True,
+                "folder": folder,
+                "plugin_id": plugin_id,
+                "path": str(existing),
+                "message": f"{folder} is already installed.",
+            })
+            continue
+        if existing is not None and force and existing.resolve() != (root / folder).resolve():
+            shutil.rmtree(existing, ignore_errors=True)
+        src = (base / folder) if base is not None else None
+        if src is not None and src.is_dir() and (src / "manifest.toml").is_file():
+            result = install_tree(
+                src,
+                force=force or (root / folder).exists(),
+                plugins_dir=root,
+                origin={"kind": "local", "path": str(src), "folder": folder},
+                trust=True,
+            )
+        else:
+            repo = OFFICIAL_REPOS.get(plugin_id)
+            if not repo:
+                result = {"ok": False, "error": f"{folder} is not in optional/base and has no GitHub repo."}
+            else:
+                result = install_github(repo, force=True, plugins_dir=root)
+        result["folder"] = folder
+        results.append(result)
+    return results
 
 
 def _headers() -> dict[str, str]:
@@ -109,12 +256,23 @@ def _manifest_data(path: Path) -> dict[str, Any]:
     return raw
 
 
-def _class_names(main_py: Path) -> set[str]:
+def _exported_names(main_py: Path) -> set[str]:
+    """Top-level classes and aliases such as ``PluginImpl = SSHConnectorPlugin``."""
     try:
         tree = ast.parse(main_py.read_text(encoding="utf-8"))
     except (OSError, SyntaxError):
         return set()
-    return {node.name for node in tree.body if isinstance(node, ast.ClassDef)}
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            names.add(node.name)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    names.add(target.id)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names.add(node.target.id)
+    return names
 
 
 def inspect_plugin(path: str | Path) -> dict[str, Any]:
@@ -149,7 +307,7 @@ def inspect_plugin(path: str | Path) -> dict[str, Any]:
     main_py = folder / "main.py"
     if not main_py.is_file():
         errors.append("main.py is missing")
-    elif class_name and class_name not in _class_names(main_py):
+    elif class_name and class_name not in _exported_names(main_py):
         errors.append(f"{class_name} is not a class in main.py")
     tools_init = folder / "tools" / "__init__.py"
     if (folder / "tools").is_dir() and tools_init.is_file():
@@ -191,8 +349,7 @@ def write_origin(folder: Path, payload: dict[str, Any]) -> None:
 
 
 def describe_source(folder: Path, plugin_id: str) -> dict[str, Any]:
-    if plugin_id in KIT_IDS:
-        return {"kind": "kit", "note": "Included with Kerniq."}
+    del plugin_id
     origin = read_origin(folder)
     if not origin:
         return {"kind": "unknown", "note": "No source recorded, so updates cannot be checked."}
@@ -204,7 +361,7 @@ def security_scan(root: Path) -> dict[str, Any]:
     files_scanned = 0
     risk = "low"
     for py in Path(root).rglob("*.py"):
-        if any(part in py.parts for part in (".git", "__pycache__", ".venv", "venv")):
+        if any(part in {".git", "__pycache__", ".venv", "venv", "tests", "test"} for part in py.parts):
             continue
         try:
             text = py.read_text(encoding="utf-8", errors="ignore")
@@ -271,6 +428,37 @@ def _probe_plugin(dest: Path) -> str:
     return ""
 
 
+def _spill_bundle(archive: Path, root: Path) -> list[str]:
+    """Write nested plugin zips into the plugins folder. Empty if this is not a bundle."""
+    spilled: list[str] = []
+    with zipfile.ZipFile(archive) as zf:
+        members = []
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            name = _zip_name(info.filename)
+            if not name:
+                raise ValueError("unsafe path in archive")
+            members.append((info, name))
+        if any(name.endswith("manifest.toml") for _info, name in members):
+            return []
+        inners = [(info, name) for info, name in members if name.lower().endswith(".zip")]
+        if not inners:
+            return []
+        for info, name in inners:
+            dest_name = Path(name).name
+            if not dest_name or dest_name.startswith(".") or not dest_name.lower().endswith(".zip"):
+                continue
+            dest = root / dest_name
+            if dest.resolve() == archive.resolve():
+                continue
+            if not dest.exists():
+                with zf.open(info) as source, open(dest, "wb") as handle:
+                    shutil.copyfileobj(source, handle)
+            spilled.append(dest.name)
+    return spilled
+
+
 def adopt_plugin_archives(plugins_dir: Path | None = None) -> list[dict[str, Any]]:
     """Install plugin zip files that were dropped into the plugins folder.
 
@@ -281,7 +469,22 @@ def adopt_plugin_archives(plugins_dir: Path | None = None) -> list[dict[str, Any
     if not root.is_dir():
         return []
     results: list[dict[str, Any]] = []
-    for archive in sorted(root.iterdir()):
+    for archive in sorted(path for path in root.iterdir() if path.is_file() and path.suffix.lower() == ".zip"):
+        if archive.name.startswith("."):
+            continue
+        try:
+            spilled = _spill_bundle(archive, root)
+        except (OSError, zipfile.BadZipFile, ValueError):
+            continue
+        if not spilled:
+            continue
+        try:
+            archive.unlink()
+        except OSError as exc:
+            results.append({"archive": archive.name, "ok": False, "kept": True, "error": str(exc), "unpacked": spilled})
+        else:
+            results.append({"archive": archive.name, "ok": True, "kept": False, "unpacked": spilled})
+    for archive in sorted(path for path in root.iterdir() if path.is_file() and path.suffix.lower() == ".zip"):
         if not archive.is_file() or archive.suffix.lower() != ".zip":
             continue
         if archive.name.startswith("."):
@@ -309,7 +512,8 @@ def adopt_plugin_archives(plugins_dir: Path | None = None) -> list[dict[str, Any
             for child in sorted(tmp.glob("part_*")):
                 report = inspect_plugin(child)
                 if not report.get("standalone"):
-                    continue
+                    failed = "; ".join(report.get("errors") or ["not a plugin"])
+                    break
                 placed = install_tree(
                     child,
                     force=True,
@@ -359,7 +563,7 @@ def _plugin_roots_in_zip(archive: Path) -> list[str]:
                 continue
             block = data.get("plugin") if isinstance(data.get("plugin"), dict) else data
             plugin_id = str((block or {}).get("plugin_id") or "").strip()
-            if not plugin_id or plugin_id in KIT_IDS:
+            if not plugin_id:
                 continue
             if prefix not in roots:
                 roots.append(prefix)
@@ -402,17 +606,16 @@ def install_tree(
     force: bool = False,
     plugins_dir: Path | None = None,
     origin: dict[str, Any] | None = None,
+    trust: bool = False,
 ) -> dict[str, Any]:
     report = inspect_plugin(source)
     if not report["ok"]:
         return {"ok": False, "error": "This folder is not a Kerniq plugin.", "check": report}
-    if report["kit"]:
-        return {"ok": False, "error": f"{report['plugin_id']} is part of the Kerniq kit and is not installed as an add-on.", "check": report}
     scan = security_scan(Path(report["path"]))
-    if scan["risk"] == "critical":
+    if scan["risk"] == "critical" and not trust:
         return {"ok": False, "error": "Security check failed.", "check": report, "scan": scan}
     root = plugins_root(plugins_dir)
-    dest = root / report["plugin_id"]
+    dest = root / folder_for_plugin(str(report["plugin_id"]), Path(report["path"]))
     failed = _place(Path(report["path"]), dest, force=force)
     if failed:
         failed["check"] = report
@@ -528,8 +731,6 @@ def remove_plugin(name: str, *, confirm: bool, plugins_dir: Path | None = None) 
     if folder is None:
         return {"ok": False, "error": f"Plugin not found: {name}"}
     report = inspect_plugin(folder)
-    if report.get("kit") or report.get("plugin_id") in KIT_IDS:
-        return {"ok": False, "error": f"{report.get('plugin_id') or folder.name} ships with Kerniq and cannot be removed."}
     if not confirm:
         return {"ok": False, "error": "Confirmation is required."}
     shutil.rmtree(folder)

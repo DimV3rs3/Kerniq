@@ -1,0 +1,1 @@
+"""Perception subsystem (screenshots now; UIA/OCR/VLM in later stages)."""

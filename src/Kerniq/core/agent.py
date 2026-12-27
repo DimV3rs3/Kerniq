@@ -1,6 +1,8 @@
 import logging
 import re
 import platform
+import time
+from datetime import datetime, timezone
 from typing import List, Optional
 from uuid import uuid4
 from .orchestrator import Orchestrator
@@ -24,11 +26,21 @@ KERNIQ_IDENTITY = (
     "You work at a professional level on whatever the task requires: "
     "software engineering, systems design, debugging, security review, auditing, research, and adjacent technical work. "
     "When several project files matter, read them in one turn (multiple tool calls) instead of one file per step. "
-    "Before you trust training memory about a library, API, CLI, protocol, CVE, version, or current fact, look it up. "
-    "Call web_search, and fetch_url when a page matters, before you answer or edit. "
-    "Do this in Plan and in Act. Local files do not replace a fact that can have changed. "
-    "Skip the lookup only when the user forbade the network or you just read the answer in a project file. "
-    "Do not invent a current API from memory. "
+    "Use a tool when the task needs one. Do not describe a tool instead of calling it. "
+    "Installed plugin tools are already in the tool list. Call them by name. "
+    "plugin_search, plugin_install, and plugin_update are already in the list. "
+    "Use them to find a plugin, install one, or install a newer copy. "
+    "Do not remove a plugin and do not turn a plugin on or off. "
+    "Do not say a connection tool is missing until you have looked at the tool list. "
+    "A remote machine is reached through that plugin tool, not by claiming the shell can open SSH. "
+    "MCP tools are not in the list. Call view_mcps, then import_mcp_tools with the server name. "
+    "They are named mcp.<server>.<tool>, are appended after the other tools, and belong to this chat only. "
+    "Another chat does not see them. Importing a server does not remove tools already imported. "
+    "If an mcp tool is unavailable or its server died, call update_mcps. "
+    "That refreshes the servers and this chat's tools, and removes a server that does not answer. "
+    "Look up a public fact that is not already in this chat, in a file you read, or in a tool result: "
+    "web_search, then fetch_url on the page you will use. Do not invent that fact from memory. "
+    "Do not search the web when the answer is already in front of you. "
     "The developer of Kerniq is DimVerse. "
     "Shell python and pip are the workspace sandbox .kerniq-venv. Do not use the host Python, an existing .venv, or Docker to test code. "
     "The operator's system prompt follows this identity. Follow it unless it conflicts with workspace safety rules."
@@ -155,6 +167,83 @@ TODO_CONTRACT_OPTIONAL = (
 )
 
 
+_DATE_SENTENCE = re.compile(
+    r"Current date: \d{4}-\d{2}-\d{2}\. This is today's local date, not a clock time\. "
+    r"Do not guess a different date\. If a fact depends on the date, use this one\."
+)
+
+
+def current_date_sentence() -> str:
+    """Local calendar date only. No clock time."""
+    today = datetime.now().astimezone().date().isoformat()
+    return (
+        f"Current date: {today}. This is today's local date, not a clock time. "
+        "Do not guess a different date. If a fact depends on the date, use this one."
+    )
+
+
+def stamp_current_date(text: str) -> str:
+    """Keep one current-date line in a system prompt. No clock time."""
+    line = current_date_sentence()
+    body = re.sub(r"Текущая дата:[^\n]*(?:\nЧасовой пояс:[^\n]*)?", "", text or "")
+    body = body.strip()
+    if _DATE_SENTENCE.search(body):
+        return _DATE_SENTENCE.sub(line, body, count=1).strip()
+    if not body:
+        return line
+    return body.rstrip() + "\n\n" + line
+
+
+def stamp_messages_date(messages: List[Message]) -> None:
+    """Refresh the date on every model request. The clock time is not included."""
+    for message in messages:
+        if message.role == MessageRole.SYSTEM and (message.content or "").strip():
+            message.content = stamp_current_date(message.content)
+            return
+    if messages is not None:
+        messages.insert(0, Message(role=MessageRole.SYSTEM, content=current_date_sentence()))
+
+
+def _format_chat_timestamp(timestamp: float) -> str:
+    """Форматирует timestamp сообщения в читаемый формат."""
+    if not timestamp:
+        return ""
+    try:
+        dt = datetime.fromtimestamp(float(timestamp), tz=timezone.utc)
+        now = datetime.now(timezone.utc)
+        today = now.date()
+        msg_date = dt.date()
+        time_str = dt.strftime("%H:%M")
+        if msg_date == today:
+            return time_str
+        yesterday = today.replace(day=today.day - 1)
+        if msg_date == yesterday:
+            return f"вчера в {time_str}"
+        return dt.strftime("%d.%m.%Y %H:%M")
+    except Exception:
+        return ""
+
+
+def _format_chat_last_used(timestamp: float) -> str:
+    """Форматирует last_used_at для списка чатов."""
+    if not timestamp:
+        return ""
+    try:
+        dt = datetime.fromtimestamp(float(timestamp), tz=timezone.utc)
+        now = datetime.now(timezone.utc)
+        today = now.date()
+        msg_date = dt.date()
+        time_str = dt.strftime("%H:%M")
+        if msg_date == today:
+            return time_str
+        yesterday = today.replace(day=today.day - 1)
+        if msg_date == yesterday:
+            return f"вчера в {time_str}"
+        return dt.strftime("%d.%m.%Y")
+    except Exception:
+        return ""
+
+
 def compose_system_prompt(
     user_prompt: str,
     *,
@@ -163,6 +252,10 @@ def compose_system_prompt(
     plan_handoff: bool = False,
     compose_plan: bool = False,
     host_freedom: bool = False,
+    cross_chat_enabled: bool = False,
+    user_memory_enabled: bool = False,
+    cross_chat_summaries: Optional[list] = None,
+    user_requirements: Optional[list] = None,
 ) -> str:
     """Identity first, then the operator prompt, then operational rules."""
     parts = [KERNIQ_IDENTITY]
@@ -182,15 +275,38 @@ def compose_system_prompt(
     )
     parts.append(
         "Shell commands must stay inside the workspace using relative paths. "
-        "Do not use absolute paths, UNC paths, '..', encoded commands, or network utilities."
+        "Do not use absolute paths, UNC paths, '..', or encoded commands. "
+        "The shell does not open SSH or other network clients. "
+        "Use the connection plugin's tool if it is in the list."
     )
+    # Добавляем информацию о кросс-чатовой памяти
+    if cross_chat_enabled and cross_chat_summaries:
+        summary_lines = []
+        for s in cross_chat_summaries[:10]:
+            chat_id = s.get("chat_id", "")
+            title = s.get("title", "")
+            summary = s.get("summary_text", "")[:150]
+            summary_lines.append(f"- [{chat_id}] {title}: {summary}")
+        if summary_lines:
+            parts.append(
+                "Кросс-чатовая память включена. Доступные сводки других чатов:\n"
+                + "\n".join(summary_lines)
+            )
+    # Добавляем требования пользователя
+    if user_memory_enabled and user_requirements:
+        req_lines = [f"- {r.get('text', '')}" for r in user_requirements if r.get("active", True)]
+        if req_lines:
+            parts.append(
+                "Требования пользователя (запомни и соблюдай):\n"
+                + "\n".join(req_lines)
+            )
     parts.append(TODO_CONTRACT if compose_plan else TODO_CONTRACT_OPTIONAL)
     if mode == "plan":
         parts.append(PLAN_MODE_TEXT if compose_plan else PLAN_MODE_FREE)
         parts.append(PLAN_HANDOFF_TEXT if plan_handoff else PLAN_HUMAN_TEXT)
     else:
         parts.append(ACT_MODE_TEXT if compose_plan else ACT_MODE_FREE)
-    return "\n\n".join(part for part in parts if part)
+    return stamp_current_date("\n\n".join(part for part in parts if part))
 
 
 
@@ -299,6 +415,8 @@ class Agent:
         external_read_only: bool = True,
         image_paths: Optional[List[str]] = None,
         attachment_aliases: Optional[dict] = None,
+        chat_id: Optional[str] = None,
+        mcp_imports: Optional[list] = None,
     ) -> str:
         sys_from_task = None
         user_task = task or ""
@@ -345,6 +463,11 @@ class Agent:
         if external_files:
             context.metadata["external_files"] = [str(item) for item in external_files if item]
         context.metadata["external_read_only"] = bool(external_read_only)
+        if chat_id:
+            context.metadata["chat_id"] = str(chat_id)
+        context.metadata["mcp_imports"] = [
+            str(item).strip() for item in (mcp_imports or []) if str(item or "").strip()
+        ]
         if attachment_aliases:
             context.metadata["attachment_aliases"] = {
                 str(key): str(value) for key, value in attachment_aliases.items() if key and value

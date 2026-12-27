@@ -1,164 +1,119 @@
-# Install into PATH Python when it exists. Otherwise create .venv and install there.
+# Kerniq installer for Windows.
+# Finds Python 3.11+ and hands off to scripts/install_core.py.
+# Does not install into the system interpreter unless -SystemPython is not used;
+# install_core.py creates .venv. Do not assign to $PID (it is read-only).
 $ErrorActionPreference = "Stop"
+# PowerShell 7 turns a native program's stderr into a terminating error unless this is off.
+if (Get-Variable -Name PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyContinue) {
+    $PSNativeCommandUseErrorActionPreference = $false
+}
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
-$Meta = Join-Path $Root ".kerniq"
-New-Item -ItemType Directory -Force -Path $Meta | Out-Null
 
-function Test-Py311([string]$Exe) {
-    if (-not $Exe) { return $false }
-    if ($Exe -match "WindowsApps") { return $false }
-    $isCmd = $Exe -notmatch '[\\/]'
-    if (-not $isCmd -and -not (Test-Path -LiteralPath $Exe)) { return $false }
+function Invoke-KerniqNative {
+    param(
+        [Parameter(Mandatory = $true)][string]$File,
+        [string[]]$ArgumentList
+    )
+    # Windows PowerShell 5.1 makes py.exe's "No suitable Python runtime found"
+    # a fatal error when ErrorActionPreference is Stop. A missing candidate
+    # must fall through to the next one.
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = "SilentlyContinue"
+    $code = 1
+    $lines = @()
     try {
-        $out = & $Exe -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" 2>$null
-        return $LASTEXITCODE -eq 0
+        $output = & $File @ArgumentList 2>&1
+        if ($null -ne $LASTEXITCODE) { $code = [int]$LASTEXITCODE }
+        foreach ($row in @($output)) {
+            if ($row -is [System.Management.Automation.ErrorRecord]) { continue }
+            $lines += [string]$row
+        }
     } catch {
-        return $false
+        $code = 1
+    } finally {
+        $ErrorActionPreference = $previous
     }
+    return @{ Code = $code; Text = (($lines -join "`n").Trim()) }
 }
 
-function Find-PythonOnPath {
-    $candidates = @()
-    foreach ($name in @("python", "python3")) {
-        $cmd = Get-Command $name -ErrorAction SilentlyContinue
-        if ($cmd -and $cmd.Source -notmatch "WindowsApps") { $candidates += $cmd.Source }
+function Test-KerniqPython {
+    param([string]$Exe)
+    if (-not $Exe) { return $false }
+    if ($Exe -like "*\WindowsApps\*") { return $false }
+    if (-not (Test-Path -LiteralPath $Exe)) {
+        $cmd = Get-Command $Exe -ErrorAction SilentlyContinue
+        if (-not $cmd) { return $false }
+        $Exe = $cmd.Source
     }
-    if (Get-Command py -ErrorAction SilentlyContinue) {
-        foreach ($ver in @("3.14", "3.13", "3.12", "3.11")) {
-            try {
-                $exe = & py "-$ver" -c "import sys; print(sys.executable)" 2>$null
-                if ($LASTEXITCODE -eq 0 -and $exe) { $candidates += $exe.Trim() }
-            } catch {}
+    if ($Exe -like "*\WindowsApps\*") { return $false }
+    $probe = Invoke-KerniqNative -File $Exe -ArgumentList @("-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)")
+    return $probe.Code -eq 0
+}
+
+function Resolve-KerniqPython {
+    if ($env:KERNIQ_PYTHON) {
+        if (Test-KerniqPython $env:KERNIQ_PYTHON) { return $env:KERNIQ_PYTHON }
+        Write-Error "KERNIQ_PYTHON is set but is not Python 3.11+: $($env:KERNIQ_PYTHON)"
+        exit 1
+    }
+    $candidates = @(
+        (Join-Path $Root ".venv\Scripts\python.exe"),
+        (Join-Path $Root ".kerniq\runtime\python\python.exe")
+    )
+    foreach ($candidate in $candidates) {
+        if (Test-KerniqPython $candidate) { return $candidate }
+    }
+    # py -3.11 asks only for 3.11 and fails when the installed release is 3.14 or later.
+    # Take the newest registered interpreter that is 3.11 or newer. No upper bound.
+    $pyLauncher = Get-Command py -ErrorAction SilentlyContinue
+    if ($pyLauncher) {
+        $listed = Invoke-KerniqNative -File $pyLauncher.Source -ArgumentList @("-0p")
+        $best = $null
+        $bestKey = -1
+        foreach ($row in @($listed.Text -split "`r?`n")) {
+            if ($row -notmatch '^\s*-V:(\d+)\.(\d+)') { continue }
+            $major = [int]$Matches[1]
+            $minor = [int]$Matches[2]
+            if ($major -lt 3 -or ($major -eq 3 -and $minor -lt 11)) { continue }
+            $tail = ($row -replace '^\s*-V:\S+\s+\*?\s*', '').Trim()
+            if ($tail -notmatch '(?i)python\.exe$') { continue }
+            $key = ($major * 1000) + $minor
+            if ($key -gt $bestKey) {
+                $bestKey = $key
+                $best = $tail
+            }
+        }
+        if ($best -and (Test-KerniqPython $best)) { return $best }
+        $probe = Invoke-KerniqNative -File $pyLauncher.Source -ArgumentList @("-3", "-c", "import sys; print(sys.executable); raise SystemExit(0 if sys.version_info >= (3, 11) else 1)")
+        if ($probe.Code -eq 0 -and $probe.Text) {
+            $resolved = ($probe.Text -split "`r?`n" | Select-Object -Last 1).Trim()
+            if (Test-KerniqPython $resolved) { return $resolved }
         }
     }
-    foreach ($exe in $candidates) {
-        if ($exe -match "\\\.venv\\" -or $exe -match "\\\.kerniq\\") { continue }
-        if (Test-Py311 $exe) { return $exe }
+    foreach ($name in @("python", "python3")) {
+        $cmd = Get-Command $name -ErrorAction SilentlyContinue
+        if ($cmd -and (Test-KerniqPython $cmd.Source)) { return $cmd.Source }
     }
     return $null
 }
 
-function Find-PythonOffPath {
-    $candidates = @()
-    $candidates += (Join-Path $Root ".kerniq\runtime\python\python.exe")
-    $local = Join-Path $env:LOCALAPPDATA "Programs\Python"
-    if (Test-Path $local) {
-        $candidates += Get-ChildItem -Path $local -Filter python.exe -Recurse -ErrorAction SilentlyContinue |
-            Select-Object -ExpandProperty FullName
-    }
-    foreach ($exe in $candidates) {
-        if ($exe -match "\\\.venv\\") { continue }
-        if (Test-Py311 $exe) { return $exe }
-    }
-    return $null
+$python = Resolve-KerniqPython
+if (-not $python) {
+    Write-Host "kerniq install: Python 3.11 or newer was not found."
+    Write-Host "The message 'No suitable Python runtime found' comes from py.exe, not from Kerniq."
+    Write-Host "Install Python 3.11+ from https://www.python.org/downloads/ and check 'Add python.exe to PATH', then run this script again."
+    Write-Host "This installer does not request administrator rights and does not download Python."
+    exit 1
 }
 
-function Get-Triple {
-    if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { return "aarch64-pc-windows-msvc" }
-    return "x86_64-pc-windows-msvc"
+$core = Join-Path $Root "scripts\install_core.py"
+if (-not (Test-Path -LiteralPath $core)) {
+    Write-Host "kerniq install: scripts\install_core.py is missing. This tree is incomplete."
+    exit 1
 }
 
-function Install-PrivatePython {
-    $triple = Get-Triple
-    Write-Host "Python 3.11+ was not found. Downloading a private copy into .kerniq\runtime ..."
-    $headers = @{ "User-Agent" = "Kerniq-installer" }
-    $api = Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest"
-    $asset = $api.assets | Where-Object {
-        $_.name -match "^cpython-3\.(1[1-4])\..+-$([regex]::Escape($triple))-install_only\.tar\.gz$"
-    } | Sort-Object name -Descending | Select-Object -First 1
-    if (-not $asset) { throw "Could not find a Python build for $triple" }
-    $archive = Join-Path $Meta "python.tar.gz"
-    Write-Host "Downloading $($asset.name)"
-    curl.exe -L --fail --retry 3 -A "Kerniq-installer" -o $archive $asset.browser_download_url
-    if ($LASTEXITCODE -ne 0) { throw "Python download failed" }
-    $dest = Join-Path $Meta "runtime"
-    if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
-    New-Item -ItemType Directory -Force -Path $dest | Out-Null
-    tar.exe -xzf $archive -C $dest
-    Remove-Item -Force $archive
-    $exe = Join-Path $dest "python\python.exe"
-    if (-not (Test-Path $exe)) { throw "Downloaded Python has no python.exe" }
-    return $exe
-}
-
-$createdRuntime = $false
-$createdVenv = $false
-$target = Find-PythonOnPath
-if ($target) {
-    Write-Host "Python is on PATH. Installing into that interpreter. No venv."
-    Write-Host "Using $target"
-} else {
-    Write-Host "Python is not on PATH. Kerniq will use a project .venv."
-    $base = Find-PythonOffPath
-    if (-not $base) {
-        $base = Install-PrivatePython
-        $createdRuntime = $true
-    }
-    Write-Host "Using $base to create the venv"
-    $venvDir = Join-Path $Root ".venv"
-    $target = Join-Path $venvDir "Scripts\python.exe"
-    if (-not (Test-Py311 $target)) {
-        if (Test-Path $venvDir) { Remove-Item -Recurse -Force $venvDir }
-        Write-Host "Creating .venv"
-        & $base -m venv $venvDir
-        if ($LASTEXITCODE -ne 0) { throw "python -m venv failed" }
-        $createdVenv = $true
-    }
-    if (-not (Test-Path $target)) { throw "venv python is missing" }
-}
-
-& $target -m pip --version 1>$null 2>$null
-if ($LASTEXITCODE -ne 0) {
-    & $target -m ensurepip --upgrade
-    if ($LASTEXITCODE -ne 0) { throw "pip is missing and ensurepip failed" }
-}
-
-$beforeFile = Join-Path $Meta "before.json"
-$beforeJson = & $target (Join-Path $Root "scripts\env_manifest.py") freeze $target
-if ($LASTEXITCODE -ne 0) { throw "could not read installed packages" }
-[System.IO.File]::WriteAllText($beforeFile, ($beforeJson | Out-String).Trim())
-
-Write-Host "Installing with python -m pip. Packages already present are left for uninstall to keep."
-& $target -m pip install -e ".[dev,mcp]"
-if ($LASTEXITCODE -ne 0) {
-    if (-not $createdVenv) {
-        Write-Host "Retrying with --break-system-packages"
-        & $target -m pip install --break-system-packages -e ".[dev,mcp]"
-    }
-    if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
-}
-
-Write-Host "Creating the workspace sandbox..."
-& $target -c "import pathlib,sys; from Kerniq.sandbox.venv import prepare_workspace_at_install; prepare_workspace_at_install(pathlib.Path(sys.argv[1]))" $Root
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "Workspace sandbox was not created. Kerniq itself is installed."
-}
-Write-Host "Scanning plugins and tool packs for Python libraries..."
-& $target -c "import pathlib,sys; from Kerniq.sandbox.deps import install_product_tree; install_product_tree(pathlib.Path(sys.argv[1]))" $Root
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "Library scan failed. Kerniq itself is installed."
-}
-
-$flagVenv = $(if ($createdVenv) { "1" } else { "0" })
-$flagRuntime = $(if ($createdRuntime) { "1" } else { "0" })
-& $target (Join-Path $Root "scripts\env_manifest.py") commit (Join-Path $Meta "install.json") $target $flagVenv $flagRuntime $beforeFile
-if ($LASTEXITCODE -ne 0) { throw "could not write install manifest" }
-Remove-Item -Force $beforeFile -ErrorAction SilentlyContinue
-
-$launcher = Join-Path $Meta "kerniq.cmd"
-@(
-    "@echo off",
-    "`"$target`" -m Kerniq %*"
-) | Set-Content -Path $launcher -Encoding ascii
-
-Write-Host ""
-& $target -m Kerniq --version
-Write-Host "Done."
-if ($createdVenv) {
-    Write-Host "UI:  $target -m Kerniq plugins ui"
-    Write-Host "Or:  $launcher plugins ui"
-} else {
-    Write-Host "UI:  python -m Kerniq plugins ui"
-    Write-Host "Or:  $launcher plugins ui"
-}
+$ErrorActionPreference = "Continue"
+& $python $core @args
+if ($null -eq $LASTEXITCODE) { exit 0 }
+exit $LASTEXITCODE

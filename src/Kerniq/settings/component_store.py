@@ -19,12 +19,26 @@ from .file import PLUGINS_FILE, TOOLS_FILE, read_state_file, write_state_file
 
 
 def redact_secret_fields(values: Dict[str, Any] | None) -> Dict[str, Any]:
-    """A password is not a setting. It must not be written into plugins.json."""
+    """A password is not left in the clear. Callers that only have a dict still blank it."""
     clean = dict(values or {})
     for key in list(clean):
         if "password" in str(key).lower():
             clean[key] = ""
     return clean
+
+
+def _seal_values(state_dir: Path, values: Dict[str, Any]) -> Dict[str, Any]:
+    from .secrets import seal_tree
+
+    sealed = seal_tree(state_dir, values)
+    return sealed if isinstance(sealed, dict) else dict(values)
+
+
+def _open_values(state_dir: Path, values: Dict[str, Any]) -> Dict[str, Any]:
+    from .secrets import open_tree
+
+    opened = open_tree(state_dir, values)
+    return opened if isinstance(opened, dict) else dict(values)
 
 
 class ComponentSettingsStore:
@@ -37,10 +51,19 @@ class ComponentSettingsStore:
         return PLUGINS_FILE if kind == "plugin" else TOOLS_FILE
 
     def _read(self, kind: str) -> dict:
+        from Kerniq.storage.binding import read_state_document
+
+        routed = read_state_document(self.root, self._name(kind))
+        if routed is not None:
+            return routed
         data = read_state_file(self.root, self._name(kind))
         return data if isinstance(data, dict) else {}
 
     def _write(self, kind: str, raw: dict) -> None:
+        from Kerniq.storage.binding import write_state_document
+
+        if write_state_document(self.root, self._name(kind), raw):
+            return
         write_state_file(self.root, self._name(kind), raw)
 
     def _bucket(self, raw: dict) -> dict:
@@ -54,6 +77,7 @@ class ComponentSettingsStore:
         data = self._bucket(self._read(kind)).get(component_id) or {}
         if not isinstance(data, dict):
             data = {}
+        data = _open_values(self.root, data)
         if schema:
             merged = schema.defaults()
             for field in schema.fields:
@@ -63,7 +87,7 @@ class ComponentSettingsStore:
         return dict(data)
 
     def save(self, kind: str, component_id: str, values: Dict[str, Any], schema: Optional[SettingsSchema] = None) -> Dict[str, Any]:
-        values = redact_secret_fields(values)
+        values = _seal_values(self.root, dict(values or {}))
         if schema:
             existing = self._bucket(self._read(kind)).get(component_id) or {}
             if not isinstance(existing, dict):
@@ -80,7 +104,7 @@ class ComponentSettingsStore:
         raw = self._read(kind)
         self._bucket(raw)[component_id] = values
         self._write(kind, raw)
-        return values
+        return _open_values(self.root, values)
 
     def reconcile(self, kind: str, schemas: Dict[str, Optional[SettingsSchema]]) -> None:
         """Add defaults for new ids and delete settings for ids that are gone."""
@@ -101,7 +125,7 @@ class ComponentSettingsStore:
             for field in schema.fields:
                 if field.key in current:
                     merged[field.key] = coerce_value(field, current[field.key])
-            bucket[component_id] = merged
+            bucket[component_id] = _seal_values(self.root, merged)
         self._write(kind, raw)
 
     def reset(self, kind: str, component_id: str, schema: Optional[SettingsSchema] = None) -> Dict[str, Any]:

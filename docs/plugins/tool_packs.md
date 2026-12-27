@@ -1,5 +1,7 @@
 # Tool packs
 
+Language: **English** | [Русский](../ru/plugins/tool_packs.md)
+
 Tools are grouped into **folder packs** under `src/Kerniq/tools/packs/<pack_id>/`.
 
 ## Layout

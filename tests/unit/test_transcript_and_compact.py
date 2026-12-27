@@ -8,7 +8,7 @@ from Kerniq.persistence.transcript import fold_transcript
 
 
 def _compactor():
-    path = Path(__file__).resolve().parents[2] / "plugins" / "context_compact" / "main.py"
+    path = Path(__file__).resolve().parents[2] / "optional" / "base" / "context_compact" / "main.py"
     spec = importlib.util.spec_from_file_location("context_compact_main", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -49,3 +49,29 @@ def test_compact_keeps_omitted_facts():
     assert "MAX_TOKENS" in blob
     assert "fix parser.py" in blob
     assert any(m.content == "done" for m in out)
+    assert any(m.role == MessageRole.USER and m.content == "go on" for m in out)
+
+
+def test_last_user_message_survives_and_trigger_stays_in_range():
+    plugin = _compactor()
+    assert plugin.cfg_trigger_percent == 85
+    plugin.apply_settings({"trigger_percent": 99})
+    assert plugin.cfg_trigger_percent == 95
+    plugin.apply_settings({"trigger_percent": 10})
+    assert plugin.cfg_trigger_percent == 50
+    plugin.apply_settings({"trigger_percent": 85, "keep_last": 0})
+    assert plugin.cfg_keep_last == 0
+    messages = [
+        Message(role=MessageRole.SYSTEM, content="sys"),
+        Message(role=MessageRole.USER, content="first goal"),
+        Message(role=MessageRole.ASSISTANT, content="did a lot of work"),
+        Message(role=MessageRole.USER, content="LAST_USER_EXACT"),
+        Message(role=MessageRole.ASSISTANT, content="dropped from the live turn"),
+    ]
+    out = plugin.compact(messages, summary="## Task\nkeep going\n## User preferences\nnothing of note")
+    users = [m.content for m in out if m.role == MessageRole.USER]
+    assert users == ["LAST_USER_EXACT"]
+    visible = "\n".join(m.content for m in out if m.role != MessageRole.SYSTEM)
+    assert "dropped from the live turn" not in visible
+    assert "keep going" in out[0].content
+    assert "nothing of note" in out[0].content

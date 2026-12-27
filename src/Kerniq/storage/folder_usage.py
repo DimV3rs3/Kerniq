@@ -16,6 +16,51 @@ from pathlib import Path
 
 DEFAULT_LIMIT = 4 * 1024 * 1024 * 1024
 _PRIVATE_NAMES = {"folder_usage.json", "git_sessions.json", "kerniq_installed_git.json"}
+_MANAGED_NAMES = ("workspace", "attachments", "downloads")
+
+
+def managed_roots() -> list[Path]:
+    """The folders Kerniq owns: <project>/workspace|attachments|downloads.
+
+    Empty when no project root can be found; ``is_managed`` is then
+    permissive and bookkeeping keeps working like it always did.
+    """
+    roots: list[Path] = []
+    try:
+        from Kerniq.devtools.paths import find_project_root
+
+        project = find_project_root()
+    except Exception:
+        project = None
+    if project is not None:
+        for name in _MANAGED_NAMES:
+            roots.append(Path(project) / name)
+    return roots
+
+
+def is_managed(folder: Path | str) -> bool:
+    """True when Kerniq owns the space accounting for ``folder``.
+
+    A user-selected folder outside ./workspace|./attachments|./downloads is
+    the user's own space: no baseline, no quota, no purge (the module rule).
+    """
+    roots = managed_roots()
+    if not roots:
+        return True
+    try:
+        resolved = Path(folder).resolve()
+    except OSError:
+        resolved = Path(str(folder or ""))
+    norm = os.path.normcase
+    target = norm(str(resolved))
+    for root in roots:
+        try:
+            root_res = norm(str(Path(root).resolve()))
+        except OSError:
+            root_res = norm(str(root))
+        if target == root_res or target.startswith(root_res + os.sep):
+            return True
+    return False
 
 
 def private_root() -> Path:
@@ -84,12 +129,27 @@ def _save(data: dict, path: Path | None = None) -> None:
 
 
 def account(folder: Path, *, limit: int | None = None, store: Path | None = None) -> dict:
-    """Return used bytes above the baseline. Used is never negative."""
+    """Return used bytes above the baseline. Used is never negative.
+
+    Folders outside the managed roots are not Kerniq's space: counting is
+    disabled for them and nothing is written to the store.
+    """
     folder = Path(folder)
     try:
         key = str(folder.resolve())
     except OSError:
         key = str(folder)
+    if not is_managed(folder):
+        return {
+            "path": key,
+            "name": folder.name,
+            "counted": False,
+            "current": 0,
+            "baseline": 0,
+            "used": 0,
+            "limit": 0,
+            "full": False,
+        }
     current = measure(folder)
     data = _load(store)
     row = data["folders"].get(key)
@@ -118,6 +178,8 @@ def account(folder: Path, *, limit: int | None = None, store: Path | None = None
     _save(data, store)
     return {
         "path": key,
+        "name": folder.name,
+        "counted": True,
         "current": current,
         "baseline": baseline,
         "used": used,
@@ -126,16 +188,45 @@ def account(folder: Path, *, limit: int | None = None, store: Path | None = None
     }
 
 
+def row_for_setting(name: str, setting: str, folder: Path, *, store: Path | None = None, retention_days: int = 0) -> dict:
+    """Count a folder only when the setting is the standard ``./name`` path."""
+    from Kerniq.storage.binding import standard_folder
+
+    if not standard_folder(setting, name):
+        return {
+            "name": name,
+            "path": str(setting or ""),
+            "counted": False,
+            "current": 0,
+            "baseline": 0,
+            "used": 0,
+            "limit": 0,
+            "full": False,
+        }
+    row = account(Path(folder), store=store)
+    row["name"] = name
+    if retention_days and row.get("counted"):
+        row["retention_days"] = int(retention_days)
+    return row
+
+
 def set_limit(folder: Path, limit: int, *, store: Path | None = None) -> dict:
     return account(folder, limit=max(1, int(limit)), store=store)
 
 
 def purge_older_than(folder: Path, days: int) -> int:
-    """Delete files last touched more than ``days`` ago. Zero days deletes nothing."""
+    """Delete files last touched more than ``days`` ago. Zero days deletes nothing.
+
+    Only managed folders are purged: a user-selected folder outside
+    ./workspace|./attachments|./downloads is the user's own space and Kerniq
+    never deletes from it.
+    """
     if days <= 0:
         return 0
     root = Path(folder)
     if not root.is_dir():
+        return 0
+    if not is_managed(root):
         return 0
     cutoff = time.time() - (int(days) * 86400)
     removed = 0

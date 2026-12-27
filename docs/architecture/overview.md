@@ -1,5 +1,7 @@
 # AI Agent Platform - Architectural Overview
 
+Language: **English** | [Русский](../ru/architecture/overview.md)
+
 ## 1. Goal
 The goal is to provide a modular, extensible foundation for autonomous AI agents. The platform separates the core orchestration logic from specific model providers, tools, and plugins.
 

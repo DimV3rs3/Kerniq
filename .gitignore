@@ -1,3 +1,68 @@
+# ========================
+# Data and generated files
+# ========================
+
+# Python cache
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+**/.git/
+
+# Virtual environments and runtimes
+.venv/
+.kerniq-venv/
+.kerniq-view/
+.kerniq-runtimes/
+
+# Runtime data
+session-trace/
+parser_data/
+*.log
+workspace/
+downloads/
+attachments/
+
+
+# =================
+# Project allowlist
+# =================
+
+# Ignore everything in repository root
+/*
+
+# Allow project directories
+!/docs/
+!/examples/
+!/scripts/
+!/src/
+!/plugins/
+!/tests/
+!/optional/
+
+# Allow Kerniq source
+!/src/Kerniq/
+
+# Allow directory contents recursively
+!/docs/**
+!/examples/**
+!/scripts/**
+!/src/Kerniq/**
+!/tests/**
+!/optional/**
+
+# Allow root files
+!.gitignore
+!LICENSE
+!pyproject.toml
+!README.md
+
+# ========================
+# Generated junk stays ignored even under the allowlist above.
+# Last matching pattern wins in git, so these go last.
+# ========================
 __pycache__/
 *.py[cod]
 .pytest_cache/
@@ -8,27 +73,21 @@ __pycache__/
 .kerniq-venv/
 .kerniq-view/
 .kerniq-runtimes/
-/.kerniq/
-
-/state/
-/skills/
-/sessions/
-/logs/
+.kerniq/
+.kerniq-guard/
 *.log
+session-trace/
+parser_data/
 workspace/
 downloads/
 attachments/
-
-/plugins/*
-!/plugins/web_ui/
-!/plugins/context_compact/
-!/plugins/plugin_manager/
-!/plugins/skill_manager/
-!/plugins/README.md
-
-/src/Kerniq/tools/packs/*
-!/src/Kerniq/tools/packs/__init__.py
-!/src/Kerniq/tools/packs/filesystem/
-!/src/Kerniq/tools/packs/plan/
-!/src/Kerniq/tools/packs/terminal/
-!/src/Kerniq/tools/packs/web/
+sessions/
+state/
+catalog/
+config/
+scripts/packaging/msi_web/target/
+optional/extra/ssh_connector/config.json
+optional/extra/session_trace/LOG_PATH.txt
+**/.kerniq-origin.json
+optional/extra/computer_interaction/native/**/bin/
+optional/extra/computer_interaction/native/**/obj/

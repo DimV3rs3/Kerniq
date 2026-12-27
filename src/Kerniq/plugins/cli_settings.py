@@ -7,6 +7,7 @@ written and checked without waiting for someone to open the JSON file.
 from __future__ import annotations
 
 import importlib.util
+import sys
 import tomllib
 from pathlib import Path
 from typing import Any, Optional
@@ -121,6 +122,9 @@ def collect_schemas(plugins_dirs: list[Path]) -> dict[str, SettingsSchema]:
                     print(f"{item.name}: schema was not loaded")
                     continue
                 module = importlib.util.module_from_spec(spec)
+                # dataclasses resolve ``cls.__module__`` through sys.modules, so
+                # register the module before exec (same as the plugin manager).
+                sys.modules[module_name] = module
                 spec.loader.exec_module(module)
                 cls = getattr(module, "PluginImpl", None)
                 if cls is None:

@@ -10,7 +10,12 @@ from pathlib import Path
 from typing import Optional
 from uuid import UUID
 
-from Kerniq.bootstrap import ensure_dependencies, format_bootstrap_report
+from Kerniq.bootstrap import (
+    ensure_dependencies,
+    format_bootstrap_report,
+    install_plugin_dependencies,
+    check_plugin_dependencies
+)
 from Kerniq.core.agent import Agent
 from Kerniq.models.factory import build_provider
 from Kerniq.models.catalog import provider_ids
@@ -27,6 +32,12 @@ from Kerniq.mcp.server import MCPServerAdapter
 from Kerniq.plugins.manager import PluginManager
 from Kerniq.devtools.paths import anchored_dir, find_plugins_dirs, find_project_root
 from Kerniq.plugins.base import PluginContext
+
+# Import plugin dependencies management functions
+from Kerniq.interfaces_runtime.cli.dependencies import (
+    cmd_deps_check,
+    cmd_deps_install
+)
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
@@ -46,7 +57,7 @@ async def maybe_auto_update(argv: Optional[list] = None) -> Optional[int]:
     args = list(argv) if argv is not None else sys.argv[1:]
     if not args:
         return None
-    if args[0] in {"uninstall", "remove", "update", "--help", "-h", "--version"}:
+    if args[0] in {"uninstall", "remove", "update", "upgrade", "--help", "-h", "--version"}:
         return None
     from Kerniq.devtools.update_check import maintain
 
@@ -117,7 +128,9 @@ def _quiet_mcp_logs(state_dir: Path) -> None:
         if not any(isinstance(handler, logging.FileHandler) and getattr(handler, "baseFilename", "") == str(path) for handler in root.handlers):
             handle = logging.FileHandler(path, encoding="utf-8")
             handle.setLevel(logging.INFO)
-            handle.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
+            handle.setFormatter(
+                logging.Formatter("%(asctime)s %(levelname)-5s %(name)s: %(message)s", datefmt="%H:%M:%S")
+            )
             root.addHandler(handle)
     except Exception:
         logger.debug("MCP file log was not created", exc_info=True)
@@ -126,6 +139,18 @@ def _quiet_mcp_logs(state_dir: Path) -> None:
 
 
 logger = logging.getLogger("cli")
+
+
+def _config_path(config, root) -> Path:
+    """Path of the platform config file that holds [[mcp.servers]]."""
+    try:
+        from Kerniq.settings.loader import SettingsProvider
+
+        return Path(SettingsProvider().config_path)
+    except Exception:
+        if root is not None:
+            return Path(root) / "state" / "platform.toml"
+        return Path("state") / "platform.toml"
 
 
 def _build_registry(config, workspace: Path, tool_settings_store: ToolSettingsStore):
@@ -431,6 +456,24 @@ async def async_main(argv: Optional[list] = None) -> int:
     plugin_sub.add_parser("list")
     plugin_sub.add_parser("validate")
     plugin_sub.add_parser("updates", help="Show which installed plugins have a newer version")
+    plugin_defaults = plugin_sub.add_parser(
+        "install-defaults",
+        help="Copy the four base plugins from optional/base into plugins/",
+    )
+    plugin_defaults.add_argument(
+        "--force",
+        action="store_true",
+        help="Replace already installed standard plugins",
+    )
+    plugin_deps_check = plugin_sub.add_parser("dependencies-check", help="Check plugin dependencies")
+    plugin_deps_check.add_argument("plugin", help="Plugin name to check")
+    plugin_deps_install = plugin_sub.add_parser("dependencies-install", help="Install missing plugin dependencies")
+    plugin_deps_install.add_argument("plugin", help="Plugin name to install dependencies for")
+    plugin_deps = plugin_sub.add_parser("dependencies", help="Manage plugin dependencies (check/install)")
+    plugin_deps_sub = plugin_deps.add_subparsers(dest="dep_action")
+    plugin_deps_sub.add_parser("check", help="Check if plugin dependencies are installed")
+    plugin_deps_sub.add_parser("install", help="Install missing dependencies for a plugin")
+    plugin_deps_sub.add_parser("all", help="Check/install dependencies for all plugins")
     plugin_check = plugin_sub.add_parser("check", help="Check that a folder is a standalone Kerniq plugin")
     plugin_check.add_argument("path")
     plugin_install = plugin_sub.add_parser("install", help="Install a plugin from GitHub or from a folder")
@@ -511,6 +554,23 @@ async def async_main(argv: Optional[list] = None) -> int:
     mcp_parser = subparsers.add_parser("mcp", help="MCP client/server")
     mcp_sub = mcp_parser.add_subparsers(dest="action")
     mcp_sub.add_parser("validate", help="Check MCP SDK and config")
+    mcp_servers = mcp_sub.add_parser(
+        "servers",
+        help="Manage external MCP servers ([[mcp.servers]] in the platform config)",
+    )
+    mcp_srv_sub = mcp_servers.add_subparsers(dest="server_action")
+    srv_list = mcp_srv_sub.add_parser("list", help="List configured external MCP servers")
+    srv_list.add_argument("--probe", action="store_true",
+                          help="Connect to each server and report live tool counts")
+    srv_add = mcp_srv_sub.add_parser("add", help="Add (or replace) an external MCP server")
+    srv_add.add_argument("name")
+    srv_add.add_argument("--command", default=None, help="Executable for a stdio server")
+    srv_add.add_argument("--args", nargs="*", default=[], help="Arguments for the command")
+    srv_add.add_argument("--env", action="append", default=None,
+                         help="Environment variable K=V (repeatable)")
+    srv_add.add_argument("--url", default=None, help="URL for a streamable-HTTP server")
+    srv_rm = mcp_srv_sub.add_parser("remove", help="Remove an external MCP server")
+    srv_rm.add_argument("name")
     mcp_serve = mcp_sub.add_parser("serve", help="Run MCP server on stdio")
     mcp_serve.add_argument(
         "--workspace",
@@ -523,20 +583,29 @@ async def async_main(argv: Optional[list] = None) -> int:
         help="Write a portable MCP client config for this machine (and LM Studio if present)",
     )
 
+    def _package_flags(parser: argparse.ArgumentParser, *, check: bool) -> None:
+        parser.add_argument("-y", "--yes", action="store_true", help="Install without asking")
+        parser.add_argument("--repo", default="DimV3rs3/Kerniq", help="GitHub owner/repo for Kerniq")
+        scope = parser.add_mutually_exclusive_group()
+        scope.add_argument("-a", "--all", action="store_true", help="Kerniq first, then installed plugins")
+        scope.add_argument("-p", "--plugin", metavar="PLUGIN", help="Only this plugin")
+        if check:
+            parser.add_argument(
+                "--check",
+                action="store_true",
+                help="Exit 2 when something newer exists. Still does not install.",
+            )
+
     update_parser = subparsers.add_parser(
         "update",
-        help="Download the latest Kerniq release and keep settings, plugins, and language packs",
+        help="Check for a newer Kerniq release. Does not install it",
     )
-    update_parser.add_argument(
-        "--repo",
-        default="DimV3rs3/Kerniq",
-        help="GitHub owner/repo (default: DimV3rs3/Kerniq)",
+    _package_flags(update_parser, check=True)
+    upgrade_parser = subparsers.add_parser(
+        "upgrade",
+        help="Install a newer release and restart Kerniq",
     )
-    update_parser.add_argument(
-        "--check",
-        action="store_true",
-        help="Only report whether a newer release exists. Do not install it.",
-    )
+    _package_flags(upgrade_parser, check=False)
 
     autostart_parser = subparsers.add_parser(
         "autostart",
@@ -592,6 +661,12 @@ async def async_main(argv: Optional[list] = None) -> int:
             deferred=bool(getattr(args, "deferred", False)),
         )
 
+    if args.command == "repair":
+        from Kerniq.devtools.repair import repair as do_repair
+        report = do_repair()
+        print(report.summary())
+        return 1 if report.errors else 0
+
     # Soft auto-update (skip uninstall/update itself)
     await maybe_auto_update(argv)
 
@@ -602,6 +677,13 @@ async def async_main(argv: Optional[list] = None) -> int:
         return 1
 
     ui_launch = args.command == "plugins" and getattr(args, "action", None) == "ui"
+    if not ui_launch:
+        try:
+            from Kerniq.storage.binding import maybe_ask
+
+            maybe_ask(config.storage.state_dir)
+        except Exception:
+            logger.debug("database prompt skipped", exc_info=True)
     if config.application.auto_install_deps and args.command in ("run", "doctor", "plugins") and not ui_launch:
         ensure_dependencies(auto_install=True)
 
@@ -630,23 +712,17 @@ async def async_main(argv: Optional[list] = None) -> int:
 
     pm = PluginManager(context_factory=plugin_ctx_factory)
 
-    if args.command == "update":
-        from Kerniq.devtools.update_check import apply_update, check_for_update
+    if args.command in ("update", "upgrade"):
+        from Kerniq.devtools.update_check import run_packages
 
-        info = await check_for_update(repo=getattr(args, "repo", None) or "DimV3rs3/Kerniq")
-        print(info.message)
-        if info.error in ("auth",) and info.remote_version is None:
-            return 1
-        if not info.is_newer:
-            return 0
-        if getattr(args, "check", False):
-            if info.release_url:
-                print(f"Release page: {info.release_url}")
-            return 2
-        print("Updating in place. Settings, user plugins, and language packs are kept.")
-        ok, msg = apply_update(repo=getattr(args, "repo", None) or "DimV3rs3/Kerniq")
-        print(msg)
-        return 0 if ok else 1
+        return await run_packages(
+            action=args.command,
+            yes=bool(getattr(args, "yes", False)),
+            all_targets=bool(getattr(args, "all", False)),
+            plugin=getattr(args, "plugin", None),
+            repo=getattr(args, "repo", None) or "DimV3rs3/Kerniq",
+            strict_check=bool(getattr(args, "check", False)),
+        )
 
     if args.command == "autostart":
         from Kerniq.devtools.autostart import configure, current
@@ -858,6 +934,92 @@ async def async_main(argv: Optional[list] = None) -> int:
                 else:
                     print(f"  {row['plugin_id']:24} {row.get('note') or row.get('kind')}")
             return 0
+        if args.action == "install-defaults":
+            from Kerniq.plugins.distribution import BASE_PLUGINS, install_local_bases
+
+            dest = plugin_dirs[0] if plugin_dirs else Path("plugins")
+            folders = [folder for folder, _plugin_id in BASE_PLUGINS]
+            force = bool(getattr(args, "force", False))
+            try:
+                rows = install_local_bases(folders, plugins_dir=dest, force=force)
+            except Exception as exc:
+                print(f"Could not install base plugins: {exc}", file=sys.stderr)
+                return 1
+            failed = 0
+            for row in rows:
+                folder = row.get("folder") or row.get("plugin_id")
+                if row.get("ok"):
+                    print(row.get("message") or f"{folder}: installed")
+                else:
+                    failed += 1
+                    print(f"{folder}: {row.get('error')}", file=sys.stderr)
+            if failed:
+                print(
+                    "CLI and MCP keep working. Re-run with --force, or install one folder "
+                    "from optional/base into plugins/.",
+                    file=sys.stderr,
+                )
+            return 1 if failed else 0
+        if args.action == "dependencies":
+            # Handle the new 'dependencies' subcommand
+            dep_action = getattr(args, "dep_action", None)
+            if dep_action == "check":
+                # Check all plugins
+                from Kerniq.bootstrap import check_plugin_dependencies
+                all_ok = True
+                for d in plugin_dirs:
+                    for plugin_dir in sorted(d.iterdir()):
+                        if not plugin_dir.is_dir() or plugin_dir.name.startswith("."):
+                            continue
+                        if not (plugin_dir / "manifest.toml").is_file():
+                            continue
+                        result = check_plugin_dependencies(plugin_dir)
+                        if result['missing'] > 0:
+                            print(f"\n{plugin_dir.name}: {result['missing']} missing dependency(-ies)")
+                            all_ok = False
+                        else:
+                            print(f"{plugin_dir.name}: OK")
+                return 0 if all_ok else 1
+            elif dep_action == "install":
+                # Install dependencies for all plugins
+                from Kerniq.bootstrap import install_plugin_dependencies
+                for d in plugin_dirs:
+                    for plugin_dir in sorted(d.iterdir()):
+                        if not plugin_dir.is_dir() or plugin_dir.name.startswith("."):
+                            continue
+                        if not (plugin_dir / "manifest.toml").is_file():
+                            continue
+                        result = install_plugin_dependencies(plugin_dir)
+                        if result['failed'] > 0:
+                            print(f"{plugin_dir.name}: {result['failed']} failed")
+                        else:
+                            print(f"{plugin_dir.name}: OK")
+                return 0
+            elif dep_action == "all":
+                # Check and install all
+                from Kerniq.bootstrap import check_plugin_dependencies, install_plugin_dependencies
+                all_ok = True
+                for d in plugin_dirs:
+                    for plugin_dir in sorted(d.iterdir()):
+                        if not plugin_dir.is_dir() or plugin_dir.name.startswith("."):
+                            continue
+                        if not (plugin_dir / "manifest.toml").is_file():
+                            continue
+                        result = check_plugin_dependencies(plugin_dir)
+                        if result['missing'] > 0:
+                            print(f"\n{plugin_dir.name}: installing {result['missing']} dependency(-ies)...")
+                            install_result = install_plugin_dependencies(plugin_dir)
+                            if install_result['failed'] > 0:
+                                print(f"  {install_result['failed']} failed")
+                                all_ok = False
+                            else:
+                                print(f"  OK")
+                        else:
+                            print(f"{plugin_dir.name}: OK")
+                return 0 if all_ok else 1
+            else:
+                print("Usage: kerniq plugins dependencies check|install|all")
+                return 1
         if args.action == "list":
             for d in plugin_dirs:
                 await pm.discover_and_load(d)
@@ -983,9 +1145,11 @@ async def async_main(argv: Optional[list] = None) -> int:
                     break
             if ui_dir is None:
                 print(
-                    "Web UI plugin not found. Searched plugin dirs:\n  "
-                    + "\n  ".join(str(d) for d in plugin_dirs)
-                    + "\nSet KERNIQ_ROOT to the Kerniq project folder.",
+                    "Web UI is not installed. The CLI and MCP server work without it.\n"
+                    "Install the base set: python -m Kerniq plugins install-defaults\n"
+                    "Or only this plugin: copy optional/base/web_ui to plugins/web_ui\n"
+                    "Searched:\n  "
+                    + "\n  ".join(str(d) for d in plugin_dirs),
                     file=sys.stderr,
                 )
                 return 1
@@ -1289,6 +1453,71 @@ async def async_main(argv: Optional[list] = None) -> int:
         print("Usage: settings show | settings set section.name value | settings reset | settings language")
         return 1
     if args.command == "mcp":
+        if getattr(args, "action", None) == "servers":
+            from Kerniq.mcp.servers import TomlServerStore
+
+            store = TomlServerStore(_config_path(config, find_project_root()))
+            server_action = getattr(args, "server_action", None)
+            if server_action in (None, "list"):
+                entries = store.list_entries()
+                if not entries:
+                    print("No external MCP servers configured.")
+                    print(f"Add one: kerniq mcp servers add NAME --command CMD [--args ...] | --url URL")
+                    return 0
+                probe_bridge = None
+                live: dict = {}
+                if getattr(args, "probe", False):
+                    try:
+                        from Kerniq.mcp.bridge import ExternalMCPBridge, _slug as _srv_slug, specs_from_config
+
+                        specs = specs_from_config(config)
+                        probe_bridge = ExternalMCPBridge(specs)
+                        tools = await probe_bridge.connect_all()
+                        for t in tools:
+                            srv = t.category.split(":", 1)[-1]
+                            live[_srv_slug(srv)] = live.get(_srv_slug(srv), 0) + 1
+                    except Exception as exc:  # pragma: no cover - diagnostics only
+                        print(f"Probe failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+                for entry in entries:
+                    name = str(entry.get("name") or "?")
+                    target = entry.get("url") or f"{entry.get('command', '')} {' '.join(map(str, entry.get('args') or []))}".strip()
+                    kind = "http" if entry.get("url") else "stdio"
+                    suffix = ""
+                    if probe_bridge is not None:
+                        err = probe_bridge.errors.get(_srv_slug(name))
+                        suffix = f"  [ERROR {err}]" if err else f"  [{live.get(_srv_slug(name), 0)} tools]"
+                    print(f"{name} ({kind}): {target}{suffix}")
+                if probe_bridge is not None:
+                    await probe_bridge.close()
+                return 0
+            if server_action == "add":
+                env_map = {}
+                for item in getattr(args, "env", None) or []:
+                    if "=" in str(item):
+                        k, v = str(item).split("=", 1)
+                        env_map[k.strip()] = v
+                    else:
+                        print(f"Ignoring --env without '=': {item}", file=sys.stderr)
+                spec = {
+                    "name": args.name,
+                    "command": args.command or "",
+                    "args": list(args.args or []),
+                    "env": env_map,
+                    "url": args.url or "",
+                }
+                if not spec["command"] and not spec["url"]:
+                    print("ERROR: provide --command (stdio) or --url (http).", file=sys.stderr)
+                    return 1
+                store.add_entry(spec)
+                print(f"Added mcp.servers entry {args.name!r} -> {store.path}")
+                print("Restart 'kerniq mcp serve' (or use the mcp_bridge_add_server MCP tool) to connect.")
+                return 0
+            if server_action == "remove":
+                ok = store.remove_entry(args.name)
+                print(f"Removed {args.name!r} from config." if ok else f"Server {args.name!r} not configured.", file=sys.stderr if not ok else sys.stdout)
+                return 0 if ok else 1
+            print("Usage: kerniq mcp servers list [--probe] | add NAME ... | remove NAME")
+            return 1
         if args.action == "validate":
             try:
                 import mcp  # noqa: F401
@@ -1298,8 +1527,26 @@ async def async_main(argv: Optional[list] = None) -> int:
             print(f"MCP enabled in config: {config.mcp.enabled}")
             print(f"MCP SDK installed: {mcp_ok}")
             print(f"published_tools: {config.mcp.published_tools or '(none)'}")
-            if config.mcp.servers:
-                print(f"configured servers: {len(config.mcp.servers)}")
+            from Kerniq.mcp.bridge import specs_from_config
+
+            specs = specs_from_config(config)
+            print(f"configured servers: {len(specs)}")
+            if specs:
+                from Kerniq.mcp.bridge import ExternalMCPBridge, _slug
+
+                bridge = ExternalMCPBridge(specs)
+                tools = await bridge.connect_all()
+                by_server: dict = {}
+                for t in tools:
+                    by_server[_slug(t.category.split(":", 1)[-1])] = by_server.get(_slug(t.category.split(":", 1)[-1]), 0) + 1
+                for spec in specs:
+                    key = _slug(spec.name)
+                    err = bridge.errors.get(key)
+                    if err:
+                        print(f"  {spec.name}: ERROR {err}", file=sys.stderr)
+                    else:
+                        print(f"  {spec.name}: OK ({by_server.get(key, 0)} tools)")
+                await bridge.close()
             if not mcp_ok:
                 print("Install: pip install 'Kerniq[mcp]'  or  pip install mcp", file=sys.stderr)
                 return 1
@@ -1334,6 +1581,44 @@ async def async_main(argv: Optional[list] = None) -> int:
             _quiet_mcp_logs(Path(config.storage.state_dir))
             store = ToolSettingsStore(config.storage.state_dir)
             registry, policy = _build_registry(config, workspace_path, store)
+            # Load plugins so tools of enabled plugins join the same registry
+            # and can be published over MCP. Disabled plugins (plugins.json) stay out.
+            pm = None
+            try:
+                pm = PluginManager(
+                    context_factory=lambda: PluginContext(
+                        logger=logging.getLogger("plugin"),
+                        config=config,
+                        event_bus=None,
+                        tool_registry=registry,
+                    )
+                )
+                for d in find_plugins_dirs():
+                    await pm.discover_and_load(d, skip_ids=["plugin_web_ui"])
+            except Exception:
+                logger.warning("Plugin loading for MCP server failed", exc_info=True)
+            # Bridge external MCP servers declared under [mcp.servers].
+            bridge = None
+            try:
+                from Kerniq.mcp.bridge import bridge_external_servers
+
+                bridge = await bridge_external_servers(
+                    config,
+                    registry,
+                    call_timeout=float(getattr(config.runtime, "timeout_seconds", 60) or 60),
+                )
+            except Exception:
+                logger.warning("External MCP bridge failed to start", exc_info=True)
+            # Register the bridge management meta-tools so an MCP client can
+            # add/remove/probe external servers through Kerniq's own MCP.
+            if bridge is not None:
+                try:
+                    from Kerniq.mcp.servers import build_bridge_meta_tools
+
+                    for meta_tool in build_bridge_meta_tools(_config_path(config, root), registry, bridge):
+                        registry.register_tool(meta_tool, replace=True)
+                except Exception:
+                    logger.warning("MCP bridge meta tools were not registered", exc_info=True)
             from Kerniq.mcp.publish import resolve_published_names
 
             published = resolve_published_names(registry, policy, config.mcp.published_tools)
@@ -1343,12 +1628,28 @@ async def async_main(argv: Optional[list] = None) -> int:
                 workspace=workspace_path,
                 security_policy=policy,
             )
+            plugin_tools = sorted(
+                t.name for t in registry.list_tools() if str(getattr(t, "plugin_id", "") or "")
+            )
             logger.info(
-                "MCP server stdio. Published: %s workspace=%s",
+                "MCP server stdio. Published: %s workspace=%s plugin_tools_loaded=%s",
                 published,
                 workspace_path,
+                plugin_tools,
             )
-            await adapter.run_stdio()
+            try:
+                await adapter.run_stdio()
+            finally:
+                if bridge is not None:
+                    try:
+                        await bridge.close()
+                    except Exception:
+                        pass
+                if pm is not None:
+                    try:
+                        await pm.shutdown_all()
+                    except Exception:
+                        pass
             return 0
         if args.action == "install":
             from Kerniq.mcp.launch import install_lmstudio_mcp, write_local_mcp_config

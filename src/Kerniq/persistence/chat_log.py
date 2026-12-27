@@ -70,6 +70,10 @@ class ChatLog:
                 prior = list(old["prior_messages"])
         else:
             model_prior = []
+        kept_imports = []
+        if isinstance(old, dict) and isinstance(old.get("mcp_imports"), list):
+            kept_imports = [str(item) for item in old.get("mcp_imports") if str(item or "").strip()]
+        now = time.time()
         rec = {
             "chat_id": str(chat_id),
             "run_id": str(run_id),
@@ -81,7 +85,13 @@ class ChatLog:
             "events": [],
             "done": False,
             "error": None,
-            "updated_at": time.time(),
+            "updated_at": now,
+            "created_at": now,
+            "last_used_at": now,
+            "finished_at": 0.0,
+            "summary": "",
+            "title": "",
+            "mcp_imports": kept_imports,
         }
         with self._lock:
             self._mem[str(chat_id)] = rec
@@ -120,6 +130,69 @@ class ChatLog:
         if rec.get("run_id"):
             self._mem["run:" + str(rec["run_id"])] = rec
         self._write(rec)
+
+    def mcp_imports(self, chat_id: str) -> list[str]:
+        rec = self._record(str(chat_id))
+        raw = (rec or {}).get("mcp_imports") or []
+        if not isinstance(raw, list):
+            return []
+        out: list[str] = []
+        seen = set()
+        for item in raw:
+            name = str(item or "").strip()
+            key = name.lower()
+            if name and key not in seen:
+                seen.add(key)
+                out.append(name)
+        return out
+
+    def set_mcp_imports(self, chat_id: str, names: list) -> None:
+        key = str(chat_id or "")
+        if not key:
+            return
+        rec = self._record(key)
+        if rec is None:
+            rec = {
+                "chat_id": key,
+                "run_id": "",
+                "user_text": "",
+                "attachments": [],
+                "prior_messages": [],
+                "messages_full": [],
+                "events": [],
+                "done": True,
+                "error": None,
+            }
+        cleaned: list[str] = []
+        seen = set()
+        for item in names or []:
+            name = str(item or "").strip()
+            low = name.lower()
+            if name and low not in seen:
+                seen.add(low)
+                cleaned.append(name)
+        rec["mcp_imports"] = cleaned
+        rec["updated_at"] = time.time()
+        self._mem[key] = rec
+        if rec.get("run_id"):
+            self._mem["run:" + str(rec["run_id"])] = rec
+        self._write(rec)
+
+    def _record(self, chat_id: str) -> Optional[dict]:
+        rec = self._mem.get(str(chat_id))
+        if rec is not None:
+            return rec
+        path = self._path(str(chat_id))
+        if not path.exists():
+            return None
+        try:
+            rec = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if isinstance(rec, dict):
+            self._mem[str(chat_id)] = rec
+            return rec
+        return None
 
     def forget(self, chat_id: str) -> None:
         """Drop one chat from memory and from disk. Missing files are fine."""
@@ -164,7 +237,9 @@ class ChatLog:
                 self._mem["run:" + str(run_id)] = rec
                 self._mem[rec["chat_id"]] = rec
             rec["events"].append(dict(event))
-            rec["updated_at"] = time.time()
+            now = time.time()
+            rec["updated_at"] = now
+            rec["last_used_at"] = now
             now = time.monotonic()
             important = event.get("type") in {
                 "tool",
@@ -188,7 +263,10 @@ class ChatLog:
                 return
             rec["done"] = done
             rec["error"] = error
-            rec["updated_at"] = time.time()
+            now = time.time()
+            rec["updated_at"] = now
+            rec["finished_at"] = now
+            rec["last_used_at"] = now
             current = project_events(
                 rec.get("user_text") or "",
                 rec.get("events") or [],

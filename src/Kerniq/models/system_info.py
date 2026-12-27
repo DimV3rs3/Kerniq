@@ -98,34 +98,54 @@ def _nvidia_smi_bin() -> Optional[str]:
     return None
 
 
-def parse_nvidia_query(text: str) -> tuple[Optional[float], Optional[float], str]:
-    """CSV rows: name, total MiB, used MiB."""
+def parse_nvidia_query(text: str) -> tuple[Optional[float], Optional[float], List[str]]:
+    """CSV rows: name, total MiB, used MiB. Handles multiple GPUs."""
     total = used = 0
     names: List[str] = []
-    seen = False
+    
     for line in (text or "").splitlines():
+        if not line.strip():
+            continue
+        
         parts = [part.strip() for part in line.split(",")]
         if len(parts) < 2:
             continue
+        
+        # Extract GPU name (first part)
+        gpu_name = parts[0] if parts[0] else "Unknown"
+        
+        # Extract numbers (total, used memory in MiB)
         numbers = []
-        label = ""
-        for part in parts:
-            token = part.split()[0] if part else ""
-            if token.replace(".", "", 1).isdigit():
-                numbers.append(float(token))
-            elif part and not label:
-                label = part
-        if len(numbers) < 1:
-            continue
-        seen = True
-        total += numbers[0]
-        if len(numbers) > 1:
-            used += numbers[1]
-        if label:
-            names.append(label)
-    if not seen:
-        return None, None, ""
-    return round(total / 1024.0, 2), round(used / 1024.0, 2), ", ".join(names)
+        for i in range(1, len(parts)):
+            token = parts[i].split()[0] if parts[i] else ""
+            try:
+                num = float(token)
+                if num >= 0:  # Valid number
+                    numbers.append(num)
+            except ValueError:
+                continue
+        
+        if numbers:
+            total += numbers[0]
+            if len(numbers) > 1 and numbers[1] is not None:
+                used += numbers[1]
+        
+        names.append(gpu_name)
+    
+    if not names:
+        return None, None, []
+    
+    # Convert MiB to GB
+    total_gb = round(total / 1024.0, 2)
+    used_gb = round(used / 1024.0, 2) if used > 0 else None
+    
+    # Deduplicate names while preserving order
+    unique_names = []
+    for name in names:
+        if name not in unique_names:
+            unique_names.append(name)
+    
+    return total_gb, used_gb, unique_names
 
 
 def _nvidia_gpu() -> tuple[Optional[float], Optional[float], str, List[str]]:
@@ -144,12 +164,20 @@ def _nvidia_gpu() -> tuple[Optional[float], Optional[float], str, List[str]]:
     except Exception as exc:
         notes.append(f"nvidia-smi failed: {exc}")
         return None, None, "", notes
-    total, used, name = parse_nvidia_query(out or "")
+    
+    total, used, names = parse_nvidia_query(out or "")
+    
     if total is None:
         notes.append("nvidia-smi returned no VRAM figure")
         return None, None, "", notes
-    notes.append(f"VRAM about {total} GB from nvidia-smi" + (f" ({name})" if name else "") + ".")
-    return total, used, name, notes
+    
+    gpu_name_str = ", ".join(names) if names else ""
+    notes.append(f"VRAM about {total} GB from nvidia-smi" + (f" ({gpu_name_str})" if gpu_name_str else "") + ".")
+    
+    # If multiple GPUs, use first name for consistency
+    primary_name = names[0] if names else ""
+    
+    return total, used, primary_name, notes
 
 
 def _drm_sysfs() -> tuple[Optional[float], Optional[float], str, List[str]]:
@@ -254,19 +282,129 @@ def _windows_registry_vram() -> tuple[Optional[float], str, List[str]]:
     return total, name, notes
 
 
+def _nvidia_smi_bin() -> Optional[str]:
+    # Try PATH first
+    found = shutil.which("nvidia-smi")
+    if found:
+        return found
+    # Windows-specific paths
+    if os.name != "nt":
+        return None
+    for candidate in (
+        r"C:\Windows\System32\nvidia-smi.exe",
+        r"C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe",
+    ):
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def _amd_gpu_info() -> tuple[Optional[float], Optional[float], str, List[str]]:
+    """AMD GPU info via rocm-smi or radeontop."""
+    notes: List[str] = []
+    total = used = 0
+    names: List[str] = []
+    
+    # Try rocm-smi
+    rocm_smi = shutil.which("rocm-smi") or shutil.which("rocm-smi.exe")
+    if rocm_smi:
+        try:
+            out = hidden_run(
+                [rocm_smi, "--showmeminfo", "vram"],
+                timeout=5,
+                text=True,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            ).stdout
+            if out:
+                for line in out.splitlines():
+                    if "GPU" in line and "Memory" in line:
+                        parts = line.split(":")
+                        if len(parts) >= 2:
+                            total_str = parts[-2].strip().split()[0] if parts[-2].strip() else ""
+                            used_str = parts[-1].strip().split()[0] if parts[-1].strip() else ""
+                            try:
+                                total += float(total_str)
+                                used += float(used_str)
+                                names.append("AMD GPU")
+                            except ValueError:
+                                continue
+        except Exception as exc:
+            notes.append(f"rocm-smi failed: {exc}")
+    
+    # Try /sys/class/drm for AMD (amdgpu)
+    if total <= 0:
+        drm_total, drm_used, drm_name, drm_notes = _drm_sysfs()
+        if drm_total and "AMD" in drm_name:
+            total = drm_total
+            used = drm_used
+            names = [n for n in drm_name.split(", ") if n]
+            notes.extend(drm_notes)
+    
+    if total <= 0:
+        return None, None, "", notes
+    
+    total_gb = round(total / 1024.0, 2)
+    used_gb = round(used / 1024.0, 2) if used > 0 else None
+    notes.append(f"VRAM about {total_gb} GB from AMD driver" + (f" ({', '.join(names)})" if names else "") + ".")
+    return total_gb, used_gb, ", ".join(names), notes
+
+
+def _intel_gpu_info() -> tuple[Optional[float], Optional[float], str, List[str]]:
+    """Intel discrete GPU info via /sys/class/drm."""
+    notes: List[str] = []
+    total = used = 0
+    names: List[str] = []
+    
+    # Try /sys/class/drm for Intel (i915)
+    drm_total, drm_used, drm_name, drm_notes = _drm_sysfs()
+    if drm_total and "Intel" in drm_name:
+        total = drm_total
+        used = drm_used
+        names = [n for n in drm_name.split(", ") if n]
+        notes.extend(drm_notes)
+    
+    if total <= 0:
+        return None, None, "", notes
+    
+    total_gb = round(total / (1024 ** 3), 2)
+    used_gb = round(used / (1024 ** 3), 2) if used else None
+    notes.append(f"VRAM about {total_gb} GB from Intel driver" + (f" ({', '.join(names)})" if names else "") + ".")
+    return total_gb, used_gb, ", ".join(names), notes
+
+
 def measure_gpu() -> tuple[Optional[float], Optional[float], str, List[str]]:
-    """NVIDIA first, then AMD/Intel sysfs, then the Windows driver record."""
-    total, used, name, notes = _nvidia_gpu()
+    """Check NVIDIA, AMD, and Intel GPUs in order."""
+    notes: List[str] = []
+    
+    # NVIDIA first
+    total, used, name, nvidia_notes = _nvidia_gpu()
     if total is not None:
+        notes.extend(nvidia_notes)
         return total, used, name, notes
-    total, used, name, extra = _drm_sysfs()
-    notes.extend(extra)
-    if total is not None:
-        return total, used, name, notes
-    total, name, extra = _windows_registry_vram()
-    notes.extend(extra)
-    if total is not None:
-        return total, None, name, notes
+    notes.append("No NVIDIA GPU detected.")
+    
+    # AMD
+    amd_total, amd_used, amd_name, amd_notes = _amd_gpu_info()
+    if amd_total is not None:
+        notes.extend(amd_notes)
+        return amd_total, amd_used, amd_name, notes
+    notes.append("No AMD GPU detected.")
+    
+    # Intel
+    intel_total, intel_used, intel_name, intel_notes = _intel_gpu_info()
+    if intel_total is not None:
+        notes.extend(intel_notes)
+        return intel_total, intel_used, intel_name, notes
+    notes.append("No Intel GPU detected.")
+    
+    # Windows registry fallback for all vendors
+    if os.name == "nt":
+        reg_total, reg_name, reg_notes = _windows_registry_vram()
+        if reg_total is not None:
+            notes.extend(reg_notes)
+            return reg_total, None, reg_name, notes
+    
     notes.append("No measured VRAM. NVIDIA, AMD, and Intel were checked. Do not assume a model fits.")
     return None, None, "", notes
 

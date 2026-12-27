@@ -1,0 +1,20 @@
+# Kerniq plugin manifest - unified format (Kerniq 0.1.12+).
+# All Kerniq plugins are developed by DimVerse with Kerniq.
+
+
+plugin_id = "plugin_lang_sandbox"
+name = "Language sandbox"
+version = "1.0.1"
+api_version = "1.0"
+manifest_version = "1.0"
+entry_point = "main.PluginImpl"
+description = "Private Node.js and .NET for the workspace shell. Host copies are not used."
+author = "DimVerse with Kerniq"
+license = "MIT"
+kerniq_version = ">=0.1.0"
+capabilities = []
+permissions = []
+dependencies = []
+
+[tools]
+expose_to_agent = false

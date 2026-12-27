@@ -1,0 +1,20 @@
+# Kerniq plugin manifest - unified format (Kerniq 0.1.12+).
+# All Kerniq plugins are developed by DimVerse with Kerniq.
+
+
+plugin_id = "desktop_gui"
+name = "Desktop GUI"
+version = "0.1.1"
+api_version = "1.0"
+manifest_version = "1.0"
+entry_point = "main.PluginImpl"
+description = "Native desktop window for Kerniq (Tkinter): in-process agent chat with token streaming. No browser, no web_ui, no HTTP."
+author = "DimVerse with Kerniq"
+license = "MIT"
+kerniq_version = ">=0.1.0"
+capabilities = ["ui"]
+permissions = []
+dependencies = []
+
+[tools]
+expose_to_agent = false

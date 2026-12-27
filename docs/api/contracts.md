@@ -1,5 +1,7 @@
 # API Contracts & DTOs
 
+Language: **English** | [Русский](../ru/api/contracts.md)
+
 This document defines the stable data structures used for communication between the different layers of the AI Agent Platform.
 
 ## 1. Model Communication

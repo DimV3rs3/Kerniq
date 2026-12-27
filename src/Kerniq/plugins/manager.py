@@ -11,6 +11,8 @@ from typing import Any, Dict, List, Optional, Type
 
 from .base import Plugin, PluginContext
 from .manifest import PluginManifest, PluginStatus
+from .compatibility import check_plugin_compatibility
+from Kerniq import __version__ as CORE_VERSION
 
 logger = logging.getLogger(__name__)
 
@@ -116,6 +118,20 @@ class PluginManager:
                 return
             self.manifests[pid] = manifest
             self.statuses[pid] = PluginStatus.DISCOVERED
+
+            # --- Compatibility check (section 1.8) ---
+            compat = check_plugin_compatibility(
+                manifest.kerniq_version,
+                CORE_VERSION,
+            )
+            if not compat.compatible:
+                from .live import drop_live
+                drop_live(pid)
+                msg = f"Plugin {pid} incompatible with core {CORE_VERSION}: {compat.reason}"
+                logger.warning(msg)
+                self.statuses[pid] = PluginStatus.ERROR
+                self.errors[pid] = msg
+                return
 
             main_py = plugin_path / "main.py"
             if not main_py.exists():

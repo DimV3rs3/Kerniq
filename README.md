@@ -1,4 +1,6 @@
-# Kerniq 0.1.10
+# Kerniq 0.2.1
+
+Language: **English** | [Русский](docs/ru/README.ru.md)
 
 Kerniq is a local-first platform for AI agents. One process takes a task, asks a model, runs the tools that model requests, and keeps the session. The same loop is used by the command line, the Web UI, and the MCP server. A model provider or a plugin is an adapter. It is not a second copy of the loop.
 
@@ -10,46 +12,105 @@ File tools may touch only the workspace you set. The model is shown `./workspace
 - Shares one settings store between the CLI and the Web UI: agent, API, prompt, chat, and interface in `state/settings.json`, tool values in `state/tools.json`, plugin values in `state/plugins.json`.
 - Ships tool packs for files, the workspace shell, the web, and the plan. The live list is `kerniq tools list`. A picture is sent only when the provider catalog says that model can see images. The model looks at a file with `view_image`, not by reading the bytes as text.
 - Keeps Plan mode and Act mode separate. Each mode has its own plan.
-- Loads plugins from folders under `plugins/`. The default kit is the Web UI, Context Compact, the Plugin Manager, and the Skill Manager. Every other plugin is a separate folder Kerniq identifies by its manifest after it is installed. `catalog/` holds those plugins so they can be published on their own. They are not loaded until then. A plugin's own tools stay out of the agent's command list unless that plugin's manifest says so. A plugin can add a screen to another plugin only when the host declares a slot for it. Skill Manager imports `SKILL.md` skills from GitHub or a folder. The model sees the name and description first and loads the instructions with `skill_load`.
+- Loads plugins from folders under `plugins/`. That folder starts empty. The CLI and the MCP server do not need a plugin. Web UI, Context Compact, Plugin Manager, and Skill Manager are the base set in `optional/base/`. The installer asks whether to copy them. Each one works on its own, and any of them can be removed. Everything else is a separate plugin, installed into `plugins/` from a zip or a repository. A plugin's own tools stay out of the agent's command list unless that plugin's manifest says so. A plugin can add a screen to another plugin only when the host declares a slot for it. Skill Manager imports `SKILL.md` skills from GitHub or a folder. The model sees the name and description first and loads the instructions with `skill_load`.
 - Includes server mode. One Kerniq process serves every browser. Each browser is a separate user with its own chats and its own workspace. MySQL is optional.
 - On a phone held upright, the Web UI stays in the agent chat. Landscape and desktop keep the editor layout.
 
 ## Install and launch
 
-Kerniq needs Python 3.11 or newer. Windows 10 and 11, current Linux, and macOS are supported. Windows 7 and 8 are not.
+Kerniq needs Python 3.11 or newer, with no upper limit. 3.14 and later are fine. Windows 10 and 11, current Linux, and macOS are supported. Windows 7 and 8 are not.
 
-The installers and the window launchers are in `scripts/`. They do not need Python already on `PATH`.
+The installers and the window launchers are in `scripts/`. They do not use sudo and they do not install into the system Python. They create a project `.venv`.
 
 | File | Use |
 |------|-----|
 | `scripts/install.bat`, `scripts/install.ps1` | Install on Windows |
-| `scripts/install.sh` | Install on Linux and macOS. `bash scripts/install.sh --server` is the only install that then asks for a database. |
+| `scripts/install.sh` | Install on Linux and macOS. On Linux a terminal also asks about server mode. Enter means no. |
+| `scripts/web_install.sh`, `scripts/web_install.ps1` | Clone the repository into a folder you choose, then run the installer above |
 | `scripts/kerniq-ui.bat`, `scripts/kerniq-ui.vbs` | Start the Web UI on Windows without a console (`kerniq-ui.vbs`) or with one (`kerniq-ui.bat`) |
 | `scripts/kerniq-ui.sh` | Start the Web UI on Linux and macOS |
 | `scripts/uninstall.bat`, `scripts/uninstall.ps1`, `scripts/uninstall.sh` | Remove the install. See Uninstall below. |
 
 ```bat
-scripts\install.bat
+scripts\install.bat A
 ```
 
 ```bash
-bash scripts/install.sh
+bash scripts/install.sh A
+```
+
+`A`, `B`, and `C` are the same on every system. `A` copies the four base plugins. `B` copies the ones you name (`KERNIQ_PLUGINS=web_ui,skill_manager`, or a prompt). `C` is CLI and MCP only. With no terminal and no `KERNIQ_INSTALL_OPTION`, the installer chooses `C` and prints how to add plugins later. `kerniq plugins install-defaults` copies all four from `optional/base/` without downloading them.
+
+On a terminal the questions come first, in this order:
+
+1. Base plugins (`A`, `B`, or `C`).
+2. Settings database. This is optional. Pressing Enter skips it and settings stay in JSON files. It is a suggestion, not a requirement. Saying yes looks for SQLite, MySQL, or PostgreSQL and then asks how to connect. One ready driver is selected without a menu.
+3. Linux only: server mode. The question does not recommend an answer. Pressing Enter means no. Windows and macOS are not asked. `--server` and `--no-server` skip the question on every system.
+
+The core install runs after those answers: a project `.venv`, then `pip install -e .`, then the plugins you accepted. If you agreed to a database, Kerniq connects after the packages are installed. If you agreed to server mode, `kerniq server init` runs at the end. A non-interactive install asks nothing: option `C`, JSON files, and no server mode.
+
+## Internet installers
+
+GitHub Releases can carry small installers that do not contain the source. Each one clones `https://github.com/DimV3rs3/Kerniq.git` into a folder you choose (the suggestion on disk is your home directory, `Kerniq`), then runs `scripts/install.sh` or `scripts/install.bat`. That is the same sequence as above: base plugins, an optional database, the core install, and on Linux the server-mode question.
+
+| File | System |
+|------|--------|
+| `Kerniq-Setup-Windows.msi` | Windows web installer. It does not include Python or the source. Git for Windows must already be installed. |
+| `Kerniq-Setup-Linux.run` | Linux. `bash Kerniq-Setup-Linux.run` |
+| `kerniq-setup_0.1.12_all.deb` | Linux package. It only installs the command `kerniq-setup`. It does not clone the repository as root. Run `kerniq-setup` yourself. |
+| `Kerniq-Setup-macOS.command` | macOS Terminal script, not a notarized package. `bash Kerniq-Setup-macOS.command` |
+
+The sources are `scripts/web_install.sh`, `scripts/web_install.ps1`, and `scripts/packaging/`. This tree does not contain a private key, so the files are unsigned until you sign them.
+
+Publish them from a computer you trust:
+
+```bash
+bash scripts/packaging/sign_release.sh \
+  Kerniq-Setup-Windows.msi \
+  Kerniq-Setup-Linux.run \
+  Kerniq-Setup-macOS.command \
+  kerniq-setup_0.1.12_all.deb
+```
+
+That writes `SHA256SUMS` in the current directory. If `gpg` already has a secret key, it also writes `SHA256SUMS.asc`. Otherwise sign the checksum file yourself:
+
+```bash
+gpg --detach-sign --armor SHA256SUMS
+```
+
+Windows Authenticode needs your certificate, on Windows:
+
+```bat
+signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /a Kerniq-Setup-Windows.msi
+```
+
+Until that signature exists, SmartScreen says the publisher is unknown (More info, then Run anyway). macOS `codesign`, `notarytool`, and `stapler` run only on a Mac, and only if you build a real `.pkg` there. The file in the release is the `.command` script.
+
+On GitHub: the repository → Releases → Draft a new release → tag `v0.2.1` → upload the four installers, `SHA256SUMS`, and `SHA256SUMS.asc` → Publish. The build number is not the tag.
+
+Someone who downloads them can check:
+
+```bash
+sha256sum -c SHA256SUMS
+gpg --verify SHA256SUMS.asc SHA256SUMS
 ```
 
 What the installer does:
 
-1. If `python`, `python3`, or `py -3.11` (or newer) is already on `PATH`, Kerniq is installed into that interpreter. No virtual environment is created.
-2. If Python is not on `PATH`, the script looks for a local install and, if needed, downloads a private CPython into `.kerniq/runtime`. It then creates `.venv` and installs there. The launchers use that environment.
-3. Install always goes through `python -m pip`. A missing `pip` command does not matter.
-4. Before installing, it records the packages already present. Uninstall removes only packages that were not there before. A `.venv` is deleted only when this install created it. A downloaded private Python is deleted only when this install downloaded it.
+1. It looks for Python 3.11+ (`KERNIQ_PYTHON`, then `.venv`, then `PATH`). On Linux and macOS, if none is found, it downloads a private CPython into `.kerniq/runtime` and does not ask for root.
+2. It creates `.venv` in the project and installs there. Set `KERNIQ_SYSTEM_PYTHON=1` only if you really want the interpreter you already have. That path fails on Debian and Ubuntu (PEP 668). sudo does not fix it.
+3. Install goes through `python -m pip install -e .`. MCP is a normal dependency, not an extra. A missing `pip` command does not matter.
+4. Before installing, it records the packages already present. Uninstall removes only packages that were not there before. `.venv` is deleted only when this install created it.
 
 From the repository root you can also install by hand:
 
 ```bash
-python -m pip install -e ".[dev,mcp]"
+python -m venv .venv
+.venv/bin/python -m pip install -e .
+.venv/bin/python -m Kerniq plugins install-defaults
 ```
 
-Optional extras: `dev` (pytest, ruff, mypy), `mcp` (the MCP SDK), `mysql` (PyMySQL, only for server mode with MySQL).
+Optional extras: `dev` (pytest, ruff, mypy), `mysql` (PyMySQL, only for server mode with MySQL). `mcp` remains as an extra so older commands that asked for `.[mcp]` still resolve.
 
 Start the Web UI after install:
 
@@ -73,7 +134,7 @@ Stop the UI from the status bar, or with Ctrl+C in the terminal that started it.
 
 ## Commands
 
-`kerniq` and `python -m Kerniq` are the same program after install. `kerniq --help` prints the command list. `kerniq --version` prints `0.1.10`. Every flag is in [docs/cli.md](docs/cli.md).
+`kerniq` and `python -m Kerniq` are the same program after install. `kerniq --help` prints the command list. `kerniq --version` prints `0.2.1`. Every flag is in [docs/cli.md](docs/cli.md).
 
 | Command | What it does |
 |---------|----------------|
@@ -105,9 +166,9 @@ kerniq run --server http://HOST:8765 --api-key KEY --task "Read the project"
 4. Send a task. Kerniq checks the tool arguments, the workspace boundary, and the approval policy, then runs the tool and sends the result back. The loop stops when the task is done, when you cancel it, or when a limit is hit (iterations, tool calls, or time).
 5. `kerniq run` stores that session under `sessions/` as JSON. The Web UI stores chats for the current user.
 
-Platform defaults that are not per-user (LM Studio URL, limits, the MCP allow-list, `auto_install_deps`) live in `config/default.toml`. The first run writes the user defaults. A later change from the CLI or the Web UI replaces those values in the same file. `kerniq plugins validate` writes missing component defaults and drops a component that is no longer installed.
+Platform defaults that are not per-user (LM Studio URL, limits, the MCP allow-list, `auto_install_deps`) live in `state/platform.toml`. There is no `config/` directory. The file is created on first use when it is missing, and it is never overwritten after that. User settings (agent, API, prompt, chat) stay in `state/settings.json`. `kerniq plugins validate` writes missing component defaults and drops a component that is no longer installed.
 
-Context trimming keeps the system prompt, the original user goal, and the newest complete tool-call groups. Token counts are an estimate (`len/4`) unless the provider returns usage or a context length. Context Compact ships in the default kit. It can replace older turns with a memory note when the transcript crosses a percent of the model window. Its settings are in that plugin's folder. Turn it off there if you only want the trim.
+Context trimming in the core keeps the system prompt, the original user goal, and the newest complete tool-call groups. Token counts are an estimate (`len/4`) unless the provider returns usage or a context length. Context Compact is optional. When it is installed it can replace older turns with a memory note. When it is not, the core still trims the window.
 
 ### System readings
 
@@ -124,7 +185,7 @@ expose_to_agent = true
 
 The default is hidden. Hidden tools are also left out of `kerniq tools list`, the system prompt, and MCP.
 
-The plugins that ship with Kerniq are the Web UI, Context Compact, the Plugin Manager, and Skill Manager. Anything else is a separate plugin. It is not part of this tree. Install it into `plugins/` and restart, or use the Plugins tab.
+The plugins that can be copied in at install time are the Web UI, Context Compact, the Plugin Manager, and Skill Manager. They are not part of the core. Anything else is a separate plugin. Install it into `plugins/` and restart, or use the Plugins tab once the Web UI is installed.
 
 Kerniq looks for a newer release of itself, and of plugins that are already installed, once when the UI or the CLI starts. That is one request, kept for six hours. Interface settings has Auto-update Kerniq and Auto-update plugins. Both start on. After an update is installed, Kerniq restarts. Settings stay.
 

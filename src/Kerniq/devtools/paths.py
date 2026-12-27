@@ -8,20 +8,16 @@ from pathlib import Path
 from typing import List, Optional
 
 
-def _has_plugins_tree(root: Path) -> bool:
-    p = root / "plugins"
-    return p.is_dir() and any(p.iterdir()) if p.exists() else False
-
-
 def _is_project_root(cur: Path) -> bool:
+    """An install is pyproject.toml plus the Kerniq package.
+
+    Plugins are optional. An empty ``plugins/`` is a valid core install
+    (CLI and MCP only). ``config/`` is not part of the layout.
+    """
     try:
-        if (cur / "pyproject.toml").is_file() and _has_plugins_tree(cur):
-            return True
-        if (cur / "config" / "default.toml").is_file() and _has_plugins_tree(cur):
-            return True
+        return (cur / "pyproject.toml").is_file() and (cur / "src" / "Kerniq" / "__init__.py").is_file()
     except OSError:
         return False
-    return False
 
 
 def _walk_for_root(start: Path) -> Optional[Path]:
@@ -196,8 +192,10 @@ def find_plugins_dirs() -> List[Path]:
                 cand = pkg_file.parents[up] / "plugins" if len(pkg_file.parents) > up else None
                 if cand is not None:
                     add(cand)
-            # Also plugins shipped next to package (if ever packaged that way)
-            add(pkg_file.parent / "plugins")
+            # A user plugin directory is not the Python package Kerniq.plugins.
+            sibling = pkg_file.parent / "plugins"
+            if sibling.is_dir() and not (sibling / "__init__.py").is_file():
+                add(sibling)
     except Exception:
         pass
 

@@ -21,7 +21,7 @@ def test_cli_does_not_hardcode_tool_imports():
     assert "WebSearchTool" not in text
     assert "FetchUrlTool" not in text
     assert "build_tool_registry" in text
-    ui = (root / "plugins/web_ui/main.py").read_text(encoding="utf-8")
+    ui = (root / "optional/base/web_ui/main.py").read_text(encoding="utf-8")
     tools_fn = ui.split("def _tools", 1)[1].split("def _plugins", 1)[0]
     assert "load_all_tools" in tools_fn
     assert "list_directory" not in tools_fn
@@ -478,7 +478,7 @@ def test_builtin_plan_defaults_are_read_and_search(tmp_path):
 def test_compact_outlines_symbols_not_bodies():
     import importlib.util
 
-    path = Path(__file__).resolve().parents[2] / "plugins" / "context_compact" / "main.py"
+    path = Path(__file__).resolve().parents[2] / "optional" / "base" / "context_compact" / "main.py"
     spec = importlib.util.spec_from_file_location("context_compact_outline", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -505,7 +505,7 @@ def test_compact_outlines_symbols_not_bodies():
 def test_summarize_sends_outline_not_source():
     import importlib.util
 
-    path = Path(__file__).resolve().parents[2] / "plugins" / "context_compact" / "main.py"
+    path = Path(__file__).resolve().parents[2] / "optional" / "base" / "context_compact" / "main.py"
     spec = importlib.util.spec_from_file_location("context_compact_sum", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -532,7 +532,9 @@ def test_summarize_sends_outline_not_source():
             )
 
     text = asyncio.run(plugin.summarize(messages, Fake()))
-    assert "class names" in seen["system"] or "method" in seen["system"]
+    assert "nothing of note" in seen["system"]
+    assert "Do not call any tools" in seen["system"]
+    assert "not from the user" in seen["system"]
     assert "Invoice" in seen["user"]
     assert "return 1" not in seen["user"]
     assert seen["internal"] == "compact"
@@ -577,7 +579,7 @@ def test_numeric_plan_ids_are_sorted():
 
 def test_compact_budget_uses_half_the_window_not_1200():
     import importlib.util
-    path = Path(__file__).resolve().parents[2] / "plugins" / "context_compact" / "main.py"
+    path = Path(__file__).resolve().parents[2] / "optional" / "base" / "context_compact" / "main.py"
     spec = importlib.util.spec_from_file_location("context_compact_budget", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)

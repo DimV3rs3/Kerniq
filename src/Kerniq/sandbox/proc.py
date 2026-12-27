@@ -26,12 +26,40 @@ def hidden_kwargs() -> dict:
 
 
 def hidden_run(args: list, **kwargs):
-    extra = hidden_kwargs()
-    flags = quiet_flags(kwargs.get("creationflags", 0) | extra.get("creationflags", 0))
-    if flags:
-        kwargs["creationflags"] = flags
-    if "startupinfo" not in kwargs and "startupinfo" in extra:
-        kwargs["startupinfo"] = extra["startupinfo"]
+    # On Windows, subprocess.run without hidden flags works fine for output capture
+    # On Linux/macOS, apply hidden flags to avoid console window
+    if os.name == "nt":
+        # Ensure output is captured when needed
+        has_stdout = "stdout" in kwargs and kwargs["stdout"] not in (None, subprocess.DEVNULL)
+        has_stderr = "stderr" in kwargs and kwargs["stderr"] not in (None, subprocess.DEVNULL)
+        
+        if not has_stdout or not has_stderr:
+            # Enable capture_output unless explicitly disabled
+            if "capture_output" not in kwargs:
+                # Remove explicit DEVNULL to avoid conflict with capture_output
+                if "stdout" in kwargs and kwargs["stdout"] == subprocess.DEVNULL:
+                    del kwargs["stdout"]
+                if "stderr" in kwargs and kwargs["stderr"] == subprocess.DEVNULL:
+                    del kwargs["stderr"]
+                kwargs["capture_output"] = True
+        
+        return subprocess.run(args, **kwargs)
+    
+    # creationflags is Windows-only. Do not set it here.
+    has_stdout = "stdout" in kwargs and kwargs["stdout"] not in (None, subprocess.DEVNULL)
+    has_stderr = "stderr" in kwargs and kwargs["stderr"] not in (None, subprocess.DEVNULL)
+    
+    if not has_stdout or not has_stderr:
+        # Enable capture_output unless explicitly disabled
+        if "capture_output" not in kwargs:
+            if "stdout" in kwargs and kwargs["stdout"] == subprocess.DEVNULL:
+                del kwargs["stdout"]
+            if "stderr" in kwargs and kwargs["stderr"] == subprocess.DEVNULL:
+                del kwargs["stderr"]
+            kwargs["capture_output"] = True
+    
+    # creationflags is a Windows CreateProcess argument. Passing it on Linux
+    # or macOS raises ValueError and used to abort the installer.
     return subprocess.run(args, **kwargs)
 
 

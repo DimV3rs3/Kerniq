@@ -105,11 +105,10 @@ class MCPServerAdapter:
             args.setdefault("tool_call_id", f"mcp-{name}")
             policy = self.security_policy
             if policy is not None:
+                from Kerniq.mcp.publish import call_decision
                 from Kerniq.security.policy import PolicyDecision
 
-                decision = policy.evaluate_tool_call(
-                    internal.name, args, getattr(internal, "risk_level", "medium"), tool=internal
-                )
+                decision = call_decision(policy, internal, args)
                 if decision != PolicyDecision.ALLOW:
                     why = "denied by security policy"
                     if decision == PolicyDecision.REQUIRE_APPROVAL:

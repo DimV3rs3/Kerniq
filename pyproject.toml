@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "Kerniq"
-version = "0.1.10"
+version = "0.2.1"
 description = "A modular Open Source AI Agent Platform"
 readme = "README.md"
 license = { text = "MIT" }
@@ -12,6 +12,7 @@ requires-python = ">=3.11"
 dependencies = [
     "httpx>=0.24.0",
     "pydantic>=2.0.0",
+    "mcp>=1.0.0",
 ]
 
 [project.optional-dependencies]
@@ -36,9 +37,12 @@ include = ["Kerniq*"]
 exclude = []
 
 [tool.pytest.ini_options]
-testpaths = ["tests", "plugins"]
+testpaths = ["tests", "optional"]
 pythonpath = ["src"]
 python_files = ["test_*.py"]
+# importlib mode: plugin test folders reuse file basenames (test_resources.py
+# exists in more than one plugin); prepend import mode collides on them.
+addopts = "--import-mode=importlib"
 norecursedirs = [".git", "node_modules", "__pycache__", "*.egg-info", "static", "vendor"]
 
 [tool.ruff]

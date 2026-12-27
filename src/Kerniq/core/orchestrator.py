@@ -10,6 +10,7 @@ from .context import TaskContext
 from ..interfaces.models import ModelRequest, ModelResponse, Message, MessageRole, GenerationOptions
 from ..interfaces.providers import ModelProvider
 from ..interfaces.errors import ProviderError, ErrorCode
+from ..tools.background import split_background
 from ..tools.registry import ToolRegistry
 from ..tools.validate_args import argument_error
 from ..security.policy import SecurityPolicy, PolicyDecision
@@ -100,10 +101,10 @@ class Orchestrator:
         except Exception:
             return text or ""
 
-    async def _run_tool_body(self, call, tool, context):
+    async def _run_tool_body(self, call, tool, context, arguments=None):
         from ..tools.deadline import tool_timeout_seconds
 
-        arguments = getattr(call, "arguments", None)
+        arguments = getattr(call, "arguments", None) if arguments is None else arguments
         if getattr(tool, "cfg_timeout_from_settings", False):
             arguments = None
         seconds = tool_timeout_seconds(
@@ -162,16 +163,36 @@ class Orchestrator:
     def _record_tool_result(self, context, call, tool, result) -> None:
         content = result.to_model_content() if hasattr(result, "to_model_content") else (result.human_readable or "")
         content = self._mask_for_model(content)
-        image = None
         output = getattr(result, "output", None)
-        if isinstance(output, dict) and isinstance(output.get("image"), dict):
-            image = output.get("image")
+        try:
+            from Kerniq.tools.site_filter import scrub_output
+
+            content, output = scrub_output(content, output)
+        except Exception:
+            logger.exception("site filter failed")
+        images = []
+        if isinstance(output, dict):
+            if isinstance(output.get("image"), dict):
+                images.append(output.get("image"))
+            extra = output.get("images")
+            if isinstance(extra, list):
+                for item in extra:
+                    if isinstance(item, dict) and item.get("path"):
+                        images.append(item)
+        seen = set()
+        unique = []
+        for item in images:
+            key = str(item.get("path") or "")
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            unique.append(item)
         context.add_message(Message(
             role=MessageRole.TOOL,
             content=content,
             tool_call_id=call.id,
             name=tool.name,
-            metadata={"images": [image]} if image else None,
+            metadata={"images": unique[:4]} if unique else None,
         ))
         if call.name == "update_plan":
             plan = (context.metadata or {}).get("plan")
@@ -184,9 +205,9 @@ class Orchestrator:
                     logger.exception("on_plan failed")
             self._pin_todo(context)
 
-    async def _execute_prepared(self, call, tool, context) -> str:
+    async def _execute_prepared(self, call, tool, context, arguments=None) -> str:
         try:
-            result = await self._run_tool_body(call, tool, context)
+            result = await self._run_tool_body(call, tool, context, arguments)
         except _RunStopped:
             logger.info("Stop requested during tool %s", call.name)
             return "stop"
@@ -205,9 +226,9 @@ class Orchestrator:
         """Run a whole turn together. Results are written back in call order."""
 
         async def one(pair):
-            call, tool = pair
+            call, tool, arguments = pair
             try:
-                return await self._run_tool_body(call, tool, context)
+                return await self._run_tool_body(call, tool, context, arguments)
             except _RunStopped:
                 return "stop"
             except Exception as exc:
@@ -216,7 +237,7 @@ class Orchestrator:
 
         outcomes = await asyncio.gather(*(one(pair) for pair in pending))
         stopped = False
-        for (call, tool), outcome in zip(pending, outcomes):
+        for (call, tool, _arguments), outcome in zip(pending, outcomes):
             if outcome == "stop":
                 stopped = True
                 continue
@@ -227,6 +248,84 @@ class Orchestrator:
                 stopped = True
             self._record_tool_result(context, call, tool, outcome)
         return "stop" if stopped else ""
+
+    def _background_hub(self):
+        return getattr(self.tool_registry, "background", None)
+
+    def _cancel_background(self) -> None:
+        hub = self._background_hub()
+        if hub is None:
+            return
+        for job in list(hub.jobs.values()):
+            task = job.get("task")
+            if task is not None and not task.done():
+                task.cancel()
+            if job.get("status") == "running":
+                hub.mark(job["id"], "Stopped.", ok=False)
+
+    def _start_background(self, call, tool, context, arguments) -> None:
+        """Start a tool and return control before it finishes."""
+        hub = self._background_hub()
+        if hub is None:
+            self._record_tool_error(context, call, RuntimeError("background jobs are not available"))
+            return
+        job_id = hub.reserve(getattr(call, "name", "") or getattr(tool, "name", "tool"))
+        task = asyncio.create_task(self._background_runner(call, tool, context, arguments, job_id))
+        hub.attach(job_id, task)
+        context.add_message(Message(
+            role=MessageRole.TOOL,
+            content=self._mask_for_model(
+                f"Started {call.name} in the background as {job_id}. "
+                "Continue with other work that does not need this result. "
+                "Call background_jobs to list jobs, or background_jobs with this job id "
+                "and wait=true when you need the result."
+            ),
+            tool_call_id=call.id,
+            name=call.name,
+        ))
+
+    async def _background_runner(self, call, tool, context, arguments, job_id: str) -> None:
+        hub = self._background_hub()
+        fake = type("Call", (), {"id": call.id, "name": call.name, "arguments": arguments})()
+        try:
+            result = await self._run_tool_body(fake, tool, context, arguments)
+        except _RunStopped:
+            if hub is not None:
+                hub.mark(job_id, "Stopped.", ok=False)
+            return
+        except Exception as exc:
+            logger.exception("Background tool %s raised", call.name)
+            if hub is not None:
+                hub.mark(job_id, str(exc), ok=False)
+            return
+        text = result.to_model_content() if hasattr(result, "to_model_content") else str(result)
+        ok = bool(getattr(result, "success", True))
+        if hub is not None:
+            hub.mark(job_id, self._mask_for_model(text), ok=ok)
+
+    async def _background_before_finish(self, context, *, nudge: bool) -> str:
+        """Let the model keep going once, then wait so a finished run still has results."""
+        hub = self._background_hub()
+        if hub is None or not hub.pending():
+            return ""
+        if nudge and not (context.metadata or {}).get("background_nudged"):
+            context.metadata["background_nudged"] = True
+            self._user_note(
+                context,
+                "Background jobs are still running. Keep working on tasks that do not need "
+                "those results, or call background_jobs with wait=true when you do. "
+                "Do not give the final answer while a result you still need is running.",
+            )
+            return "continue"
+        return await hub.wait_all()
+
+    async def _close_turn(self, context, content: str, outcome: str, detail: str = "", *, nudge: bool) -> str | None:
+        extra = await self._background_before_finish(context, nudge=nudge)
+        if extra == "continue":
+            return None
+        if extra:
+            content = ((content or "").rstrip() + "\n\n" + extra).strip()
+        return self._finish(context, content, outcome, detail)
 
     def _state_dir(self):
         try:
@@ -928,7 +1027,11 @@ class Orchestrator:
         specs = []
         registry = self.tool_registry
         if registry is not None and hasattr(registry, "get_tools_for_model"):
-            specs = list(registry.get_tools_for_model() or [])
+            imported = (context.metadata or {}).get("mcp_imports") or []
+            try:
+                specs = list(registry.get_tools_for_model(imported) or [])
+            except TypeError:
+                specs = list(registry.get_tools_for_model() or [])
         mode = str((context.metadata or {}).get("agent_mode") or "act")
         skip_gate = bool((context.metadata or {}).get("skip_plan_gate"))
         # "Build a plan" limits the first turn of a run to update_plan.
@@ -1058,10 +1161,16 @@ class Orchestrator:
             context.metadata["compacted"] = True
             self._pin_todo(context)
             if len(context.messages) < before_compact:
-                self._notify(
-                    "compacted",
-                    "Context compacted. Older turns were replaced by a memory note.",
-                )
+                shown = ""
+            handoff = getattr(compactor, "handoff_text", None)
+            if callable(handoff):
+                shown = str(handoff() or "").strip()
+            if not shown and stored:
+                shown = str(stored)
+            self._notify(
+                "compacted",
+                shown or "Context compacted. Older turns were replaced by a memory note.",
+            )
             self._checkpoint(context)
         except Exception:
             logger.exception("Context compactor failed; keeping full history")
@@ -1132,7 +1241,14 @@ class Orchestrator:
         )
         context.metadata["context_limit_estimate"] = ctx_limit
         if ctx_limit > 0:
-            input_budget = max(4096, int(ctx_limit * 0.85))
+            # With the compactor, 50–95% belongs to the handoff. A hard delete
+            # only runs at 95%, which is the highest trigger the plugin allows.
+            # Without it, Kerniq still drops older turns at 85%.
+            cut_percent = 85
+            compactor = getattr(self, "compactor", None)
+            if compactor is not None and getattr(compactor, "cfg_enabled", True):
+                cut_percent = 95
+            input_budget = max(4096, int(ctx_limit * cut_percent / 100))
         else:
             input_budget = 10**9
         mode_name = str((context.metadata or {}).get("agent_mode") or "act")
@@ -1154,6 +1270,7 @@ class Orchestrator:
         while iteration < self.max_iterations:
             if getattr(context, "cancelled", False) or self._stop_requested(context):
                 logger.info("Orchestration cancelled")
+                self._cancel_background()
                 return self._finish(context, "Stopped by user.", "cancelled", "Stopped by user.")
             # Compaction may call the model, but it is bookkeeping and must not spend an iteration.
             await self._maybe_compact(context)
@@ -1171,6 +1288,9 @@ class Orchestrator:
                 )
             self._pin_todo(context)
             context.metadata.pop("kerniq_note", None)
+            from .agent import stamp_messages_date
+
+            stamp_messages_date(context.messages)
             safe_messages = self._sanitize_for_provider(context.messages)
             if not any(m.role == MessageRole.USER for m in safe_messages):
                 safe_messages = list(safe_messages) + [
@@ -1206,6 +1326,7 @@ class Orchestrator:
                 response = await self._await_or_stop(self._generate_with_retries(request), context)
             except _RunStopped:
                 logger.info("Stop requested during model generation")
+                self._cancel_background()
                 return self._finish(context, "Stopped by user.", "cancelled", "Stopped by user.")
             except Exception as exc:
                 if int(context.metadata.get("overflow_retries") or 0) < 1 and self._is_context_overflow(exc):
@@ -1316,8 +1437,6 @@ class Orchestrator:
                     tool_calls.extend(msg.tool_calls)
 
             if not tool_calls:
-                if content_nudged:
-                    continue
                 final_msg = response.messages[-1]
                 content = (final_msg.content if final_msg else "") or ""
                 reasoning = self._response_reasoning(response)
@@ -1331,18 +1450,29 @@ class Orchestrator:
                     if empty_retries <= self.max_empty_retries:
                         self._nudge_after_empty(context)
                         continue
-                    return self._finish(
+                    closed = await self._close_turn(
                         context,
                         "Stopped: model returned empty responses repeatedly.",
                         "empty_response",
                         "Empty assistant content.",
+                        nudge=False,
                     )
+                    return closed
                 empty_retries = 0
-                # A finished reply or a thinking trace, with no tool call, ends
-                # the run. Sending that reply back as the next prompt is what
-                # produced empty_response. TASK_COMPLETED still closes a TODO,
-                # including when the flag is only in the reasoning trace.
+                # No tool call means the model finished this reply.
+                # TASK_COMPLETED on that finished text is the explicit end.
+                # Forgetting the tag is not a reason to generate again.
+                # A reply cut off by the token limit is not finished: one continuation, then stop.
                 declared = self._declares_complete(content) or self._declares_complete(reasoning)
+                truncated = finish in ("length", "max_tokens") and not declared
+                if truncated and not (context.metadata or {}).get("truncation_continued"):
+                    context.metadata["truncation_continued"] = True
+                    self._user_note(
+                        context,
+                        "The previous reply was cut off. Finish the answer. "
+                        "If the task is done, end with TASK_COMPLETED.",
+                    )
+                    continue
                 open_now = [
                     item for item in ((context.metadata or {}).get("plan") or [])
                     if isinstance(item, dict) and _plan_status_blocks(item.get("status"))
@@ -1354,21 +1484,17 @@ class Orchestrator:
                     verification = await self.verifier.verify(context.goal, context, context.workspace)
                     context.metadata["verification"] = verification.model_dump()
                     if not verification.passed:
-                        return self._finish(
-                            context,
-                            shown,
-                            "verification_failed",
-                            verification.message,
-                        )
-                    if is_unverified(verification):
-                        return self._finish(context, shown, "unverified", verification.message)
-                    return self._finish(context, shown, "verified", verification.message)
-                return self._finish(
-                    context,
-                    shown,
-                    "unverified",
-                    "No verifier was configured.",
-                )
+                        outcome, detail = "verification_failed", verification.message
+                    elif is_unverified(verification):
+                        outcome, detail = "unverified", verification.message
+                    else:
+                        outcome, detail = "verified", verification.message
+                else:
+                    outcome, detail = "unverified", "No verifier was configured."
+                closed = await self._close_turn(context, shown, outcome, detail, nudge=True)
+                if closed is None:
+                    continue
+                return closed
 
             try:
                 sig = "|".join(
@@ -1432,11 +1558,16 @@ class Orchestrator:
             for call in tool_calls:
                 if self._stop_requested(context):
                     logger.info("Stop requested before the next tool")
+                    self._cancel_background()
                     return self._finish(context, "Stopped by user.", "cancelled", "Stopped by user.")
                 logger.info(f"Executing tool: {call.name} with args {call.arguments}")
                 tool = self.tool_registry.get_tool(call.name)
+                clean_args = dict(call.arguments or {})
+                run_in_background = False
+                if tool is not None:
+                    run_in_background, clean_args = split_background(tool, call.arguments)
                 schema = tool.input_schema if tool is not None else None
-                invalid = argument_error(schema, call.arguments or {})
+                invalid = argument_error(schema, clean_args)
                 if tool is not None and hasattr(tool, "validate_arguments"):
                     try:
                         if tool.validate_arguments(call.arguments or {}) is False and not invalid:
@@ -1591,18 +1722,25 @@ class Orchestrator:
                     ))
                     continue
 
-                if getattr(self, "parallel_tools", False) and len(tool_calls) > 1:
-                    pending_exec.append((call, tool))
+                if getattr(self, "parallel_tools", False) and len(tool_calls) > 1 and not run_in_background:
+                    pending_exec.append((call, tool, clean_args))
                     continue
-                if await self._execute_prepared(call, tool, context) == "stop":
+                if run_in_background:
+                    self._start_background(call, tool, context, clean_args)
+                    continue
+                if await self._execute_prepared(call, tool, context, clean_args) == "stop":
+                    self._cancel_background()
                     return self._finish(context, "Stopped by user.", "cancelled", "Stopped by user.")
 
             if pending_exec and await self._execute_parallel(pending_exec, context) == "stop":
+                self._cancel_background()
                 return self._finish(context, "Stopped by user.", "cancelled", "Stopped by user.")
 
-        return self._finish(
+        closed = await self._close_turn(
             context,
             "Reached maximum iterations (loop limit).",
             "max_iterations",
             f"Stopped after {self.max_iterations} iterations.",
+            nudge=False,
         )
+        return closed

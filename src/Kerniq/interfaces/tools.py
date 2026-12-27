@@ -55,6 +55,8 @@ class ToolResult(BaseModel):
             return "File not found. " + (text or code)
         if self.stop_reason == "denied" or "permission" in low or "access denied" in low:
             return "Execution error: permission denied. " + (text or code)
+        if "limit" in low or "max_iterations" in low or "max_tool_calls" in low or "max_tokens" in low or "iteration limit" in low or "context limit" in low or "rate limit" in low:
+            return "Limit reached. The maximum number of iterations, tool calls, tokens or context has been exceeded. Go to the settings / limits section to adjust max_iterations, max_tool_calls, max_tokens and other limits. Use the settings tool or settings_guide to check and change them."
         if text:
             return "Execution error: " + text
         return "Execution error: the tool failed." + ((" " + code) if code else "")
@@ -114,6 +116,18 @@ class Tool(ABC):
         if saved is not None:
             return bool(saved)
         return self.plan_membership_default()
+
+    @property
+    def can_background(self) -> bool:
+        """True when the model may pass background=true and keep working.
+
+        The tool keeps running. Other calls that do not need its result go
+        ahead. The result is read later with background_jobs. A class or
+        instance attribute ``_can_background`` turns this on.
+        """
+        if "_can_background" in self.__dict__:
+            return bool(self.__dict__["_can_background"])
+        return bool(getattr(type(self), "_can_background", False))
 
     @property
     def agent_visible(self) -> bool:

@@ -64,6 +64,8 @@ _INTRINSIC_RISK = {
     "fs_write_file": RiskLevel.MEDIUM,
     "create_file": RiskLevel.MEDIUM,
     "edit_file": RiskLevel.MEDIUM,
+    "replace_code": RiskLevel.MEDIUM,
+    "insert_file": RiskLevel.MEDIUM,
     "move_file": RiskLevel.MEDIUM,
     "fs_move_file": RiskLevel.MEDIUM,
     "copy_file": RiskLevel.MEDIUM,
@@ -236,7 +238,7 @@ class SecurityPolicy:
                 return PolicyDecision.DENY
 
         name = getattr(tool, "name", None) or tool_id
-        if name in ("write_file", "edit_file", "delete_file", "create_file", "move_file", "copy_file", "rename_file", "create_directory", "unzip", "zip"):
+        if name in ("write_file", "edit_file", "delete_file", "create_file", "move_file", "copy_file", "rename_file", "create_directory", "unzip", "zip", "replace_code", "insert_file"):
             from .task_scope import current_task
             task = current_task()
             meta = getattr(task, "metadata", None) or {} if task is not None else {}

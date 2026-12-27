@@ -1,12 +1,66 @@
-"""New space in a folder is what grew past the first measurement."""
+"""New space in a folder is what grew past the first measurement.
+
+The accounting rule: only folders inside the managed roots
+(./workspace|./attachments|./downloads) are counted, limited, and purged.
+A user-selected folder outside them is the user's own space.
+"""
 
 import os
 import time
 
+import pytest
+
+import Kerniq.storage.folder_usage as folder_usage
 from Kerniq.storage.folder_usage import account, is_private_path, parse_quota, private_root, purge_older_than
 
 
+@pytest.fixture(autouse=True)
+def _managed_tmp_roots(tmp_path, monkeypatch):
+    """Point the managed roots at the test's own tmp folder tree."""
+    monkeypatch.setattr(
+        folder_usage,
+        "managed_roots",
+        lambda: [tmp_path / "workspace", tmp_path / "attachments", tmp_path / "downloads"],
+    )
+
+
+def test_unmanaged_folder_counting_is_disabled(tmp_path, monkeypatch):
+    monkeypatch.setattr(folder_usage, "managed_roots", lambda: [tmp_path / "elsewhere"])
+    folder = tmp_path / "my-own-folder"
+    folder.mkdir()
+    (folder / "big.bin").write_bytes(b"x" * 1024)
+    store = tmp_path / "usage.json"
+    row = account(folder, store=store)
+    assert row["counted"] is False
+    assert row["used"] == 0
+    assert row["full"] is False
+    assert not store.exists(), "unmanaged folders must not be written to the store"
+    assert purge_older_than(folder, 30) == 0, "Kerniq never purges user-selected space"
+
+
+def test_managed_folder_counts_and_purges(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        folder_usage, "managed_roots", lambda: [tmp_path / "workspace", tmp_path / "downloads"]
+    )
+    folder = tmp_path / "workspace"
+    folder.mkdir()
+    (folder / "a.txt").write_text("hello")
+    store = tmp_path / "usage.json"
+    first = account(folder, store=store)
+    assert first["counted"] is True
+    assert store.exists()
+    assert first["used"] == 0
+    dl = tmp_path / "downloads"
+    dl.mkdir()
+    old = dl / "old.txt"
+    old.write_text("gone")
+    os.utime(old, (time.time() - 40 * 86400, time.time() - 40 * 86400))
+    assert purge_older_than(dl, 30) == 1
+
+
 def test_baseline_ignores_files_already_there(tmp_path):
+    # The autouse fixture pins the managed roots to tmp_path, so this folder
+    # is managed and the baseline rule applies.
     folder = tmp_path / "workspace"
     folder.mkdir()
     (folder / "old.txt").write_text("hello")

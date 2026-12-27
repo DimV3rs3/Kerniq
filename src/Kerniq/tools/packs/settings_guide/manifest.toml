@@ -1,0 +1,6 @@
+pack_id = "settings_guide"
+name = "Settings guide"
+version = "1.0.0"
+description = "Tells the model where a setting lives. Hidden from the user."
+category = "other"
+entry = "Pack"

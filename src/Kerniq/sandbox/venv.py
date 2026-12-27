@@ -65,8 +65,19 @@ def sandbox_workspace(workspace: Path) -> Path | None:
     return root
 
 
+_SITE_CACHE: dict[str, Path] = {}
+
+
 def _venv_site(python: Path) -> Path:
-    """site-packages of this venv, asked from that interpreter when it runs."""
+    """site-packages of this venv, asked from that interpreter when it runs.
+
+    Memoised per interpreter: callers run this on every sandboxed command and
+    each miss would otherwise spawn a subprocess.
+    """
+    key = str(python)
+    cached = _SITE_CACHE.get(key)
+    if cached is not None:
+        return cached
     result = hidden_run(
         [str(python), "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
         capture_output=True,
@@ -76,15 +87,18 @@ def _venv_site(python: Path) -> Path:
     )
     text = (result.stdout or "").strip()
     if result.returncode == 0 and text:
-        return Path(text)
-    if os.name == "nt":
-        return python.parent.parent / "Lib" / "site-packages"
-    return (
-        python.parent.parent
-        / "lib"
-        / f"python{sys.version_info.major}.{sys.version_info.minor}"
-        / "site-packages"
-    )
+        site = Path(text)
+    elif os.name == "nt":
+        site = python.parent.parent / "Lib" / "site-packages"
+    else:
+        site = (
+            python.parent.parent
+            / "lib"
+            / f"python{sys.version_info.major}.{sys.version_info.minor}"
+            / "site-packages"
+        )
+    _SITE_CACHE[key] = site
+    return site
 
 
 def _bootstrap_pip(python: Path) -> None:
@@ -206,15 +220,10 @@ def install_guard(python: Path) -> None:
     """Install the process guard into the venv so scripts cannot call host programs."""
     from Kerniq.sandbox.guard import sitecustomize_source
 
-    if os.name == "nt":
-        site = python.parent.parent / "Lib" / "site-packages"
-    else:
-        site = (
-            python.parent.parent
-            / "lib"
-            / f"python{sys.version_info.major}.{sys.version_info.minor}"
-            / "site-packages"
-        )
+    # Ask the sandbox interpreter where its site-packages really is: the venv
+    # may belong to a different Python than the host process, and writing the
+    # guard into lib/pythonX.Y of the wrong version leaves it silently unloaded.
+    site = _venv_site(python)
     try:
         site.mkdir(parents=True, exist_ok=True)
         dest = site / "sitecustomize.py"
@@ -259,7 +268,7 @@ def apply_sandbox_env(
                 kept.append(part)
         return os.pathsep.join(kept) if kept else os.defpath
 
-    if not use_venv or python is None and not use_venv:
+    if not use_venv:
         out.pop("VIRTUAL_ENV", None)
         out.pop("KERNIQ_SANDBOX", None)
         out.pop("PYTHONSAFEPATH", None)

@@ -1,5 +1,7 @@
 # MCP Server
 
+Language: **English** | [Русский](../ru/mcp/server.md)
+
 Kerniq can act as an MCP **server** and expose selected internal tools to external MCP clients
 (LM Studio chat, Claude Desktop, other agents, IDEs).
 
@@ -23,7 +25,46 @@ pip install -e ".[mcp]"
 3. On `call_tool`, the adapter maps the MCP request to the internal `Tool.execute(...)` with a workspace-bound context.
 4. Transport is **stdio** (official `mcp` ≥ 2.0 low-level `Server` + `stdio_server`). Logs go to **stderr**.
 
-**Not every Kerniq tool is published by default.** Dangerous tools (`run_command`, write/delete file) stay off the allowlist unless you add them explicitly.
+**Not every Kerniq tool is published by default.** Tools whose risk sits above the auto-approve ceiling are skipped unless they come from a trusted source: an **installed plugin** (operator chose to install it) or a **configured external server** (bridge). Critical-risk tools and `agent_visible = False` commands stay off regardless. In other words, `list_tools` includes:
+
+* built-in Kerniq packs the policy would run without a human,
+* tool-pack tools of every enabled plugin (`skill_*`, `mail_*`, `binary_*`, `github_*`, …),
+* tools of bridged external MCP servers (see below),
+* three bridge management meta-tools: `mcp_bridge_status`, `mcp_bridge_add_server`, `mcp_bridge_remove_server`.
+
+## External MCP servers (bridge)
+
+Kerniq can connect **other** MCP servers and re-publish their tools through its own MCP server — a full proxy. Servers are declared under `[[mcp.servers]]` in `state/platform.toml`:
+
+```toml
+[[mcp.servers]]
+name = "context7"
+command = "npx"                 # stdio transport
+args = ["-y", "@upstash/context7-mcp"]
+env = {}
+
+[[mcp.servers]]
+name = "remote"                  # streamable HTTP transport
+url = "http://127.0.0.1:8100/mcp"
+```
+
+Their tools appear as `<name>__<tool>` and follow the same publication rules.
+Connections are lazy and self-healing: a server that dies is re-spawned on the next call.
+
+Manage them from the CLI:
+
+```bash
+kerniq mcp servers list [--probe]        # configured servers (+ live tool counts)
+kerniq mcp servers add NAME --command CMD --args A B [--env K=V]
+kerniq mcp servers add NAME --url http://host/mcp
+kerniq mcp servers remove NAME
+```
+
+…or at runtime through Kerniq's own MCP (persists to config immediately):
+
+* `mcp_bridge_status` — transport, target, live status per server,
+* `mcp_bridge_add_server {name, command|url, args?, env?}` — connect now + persist,
+* `mcp_bridge_remove_server {name}` — unregister tools + delete config block.
 
 ## Run
 

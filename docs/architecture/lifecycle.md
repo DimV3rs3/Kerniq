@@ -1,5 +1,7 @@
 # Architecture Lifecycle
 
+Language: **English** | [Русский](../ru/architecture/lifecycle.md)
+
 This document describes the lifecycles of key components within the AI Agent Platform.
 
 ## 1. Task Lifecycle

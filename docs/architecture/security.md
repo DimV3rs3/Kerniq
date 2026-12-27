@@ -1,5 +1,7 @@
 # Security Architecture
 
+Language: **English** | [Русский](../ru/architecture/security.md)
+
 Kerniq enforces a **policy**, not an operating-system sandbox. The process has
 the same filesystem and network rights as the user who started it. Docker or a
 VM is required if those OS rights themselves must be limited. Do not describe
@@ -153,8 +155,8 @@ app; a hand edit of those fields is treated as tampering.
 
 ## 7. Updates
 
-`kerniq update` downloads the latest GitHub release and copies it onto the
-project. `kerniq update --check` only reports. `state/`, `sessions/`,
+`kerniq update` only reports a newer GitHub release. `kerniq upgrade` copies
+it onto the project and restarts a running Web UI. `state/`, `sessions/`,
 `logs/`, `workspace/`, user-installed plugins, and language packs that are
 not in the release are left in place. Bundled files, including
 `plugins/web_ui/languages/ru.json`, are updated. A missing `host_freedom`

@@ -1,9 +1,11 @@
 # MCP Client Integration
 
+Language: **English** | [Русский](../ru/mcp/client.md)
+
 The AI Agent Platform can act as an MCP (Model Context Protocol) client, allowing it to use tools provided by external MCP servers.
 
 ## Configuration
-External MCP servers are configured in `config/default.toml` under the `[mcp]` section:
+External MCP servers are configured in `state/platform.toml` under the `[mcp]` section:
 
 ```toml
 [mcp]

@@ -1,0 +1,6 @@
+pack_id = "viewers"
+name = "Tool Viewers"
+version = "1.0.0"
+description = "Tools to explore plugins and MCP servers and get their tools on demand. Prevents initial tool list overload."
+category = "viewers"
+entry = "Pack"

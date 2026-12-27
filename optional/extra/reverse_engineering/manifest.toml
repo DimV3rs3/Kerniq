@@ -1,0 +1,20 @@
+# Kerniq plugin manifest - unified format (Kerniq 0.1.12+).
+# All Kerniq plugins are developed by DimVerse with Kerniq.
+
+
+plugin_id = "reverse_engineering"
+name = "Reverse Engineering Toolkit"
+version = "0.1.2"
+api_version = "1.0"
+manifest_version = "1.0"
+entry_point = "main.PluginImpl"
+description = "Comprehensive reverse engineering toolkit for analyzing executable files, binary formats, libraries, firmware, and compiled artifacts. Provides binary identification, metadata extraction, disassembly, decompilation, string analysis, import/export tables, section inspection, cross-reference analysis, and call graph generation."
+author = "DimVerse with Kerniq"
+license = "MIT"
+kerniq_version = ">=0.1.0"
+capabilities = ["tools"]
+permissions = []
+dependencies = []
+
+[tools]
+expose_to_agent = true

@@ -34,6 +34,49 @@ def _resolved(path: Path) -> Path:
         return path.absolute()
 
 
+def _is_link(path: Path) -> bool:
+    """True for symlinks and for Windows junctions (reparse points).
+
+    Junctions do not need the SeCreateSymbolicLink privilege, so on Windows
+    they are the fallback when ``Path.symlink_to`` fails with WinError 1314.
+    """
+    if path.is_symlink():
+        return True
+    try:
+        return bool(getattr(os.lstat(path), "st_file_attributes", 0) & 0x400)
+    except OSError:
+        return False
+
+
+def _unlink_link(path: Path) -> None:
+    """Remove a link (symlink or junction) without touching its target."""
+    try:
+        if path.is_dir() and not path.is_symlink():
+            os.rmdir(path)
+            return
+    except OSError:
+        pass
+    path.unlink(missing_ok=True)
+
+
+def _make_junction(link: Path, target: Path) -> None:
+    """Windows directory junction, usable without admin privileges."""
+    import subprocess
+
+    kwargs = {}
+    if os.name == "nt":
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        kwargs["creationflags"] = creationflags
+    proc = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+        capture_output=True,
+        **kwargs,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stdout or b"").decode("utf-8", "replace").strip()
+        raise RuntimeError(f"mklink /J failed ({proc.returncode}): {detail}")
+
+
 def model_roots(workspace) -> ModelRoots:
     """Physical folders for one desktop workspace. The view is a sibling.
 
@@ -138,9 +181,9 @@ def _view_path(workspace: Path) -> Path:
 
 def _view_matches(view: Path, workspace: Path) -> bool:
     link = view / "workspace"
-    if not link.exists() and not link.is_symlink():
+    if not link.exists() and not _is_link(link):
         return True
-    if not link.is_symlink():
+    if not _is_link(link):
         return False
     try:
         return _resolved(link) == _resolved(workspace)
@@ -149,7 +192,7 @@ def _view_matches(view: Path, workspace: Path) -> bool:
 
 
 def _looks_like_view(path: Path) -> bool:
-    if path.is_symlink():
+    if _is_link(path):
         return path.name == VIEW_NAME
     if not path.is_dir():
         return False
@@ -164,7 +207,10 @@ def _remove_tree(path: Path, depth: int = 0) -> None:
     """Delete a view without following a symlink back into itself."""
     if depth > 6:
         return
-    if path.is_symlink() or path.is_file():
+    if _is_link(path):
+        _unlink_link(path)
+        return
+    if path.is_file():
         path.unlink(missing_ok=True)
         return
     if not path.is_dir():
@@ -177,9 +223,9 @@ def _remove_tree(path: Path, depth: int = 0) -> None:
 def prune_nested_view(workspace: Path) -> None:
     """Remove a `.kerniq-view` that was created inside the workspace."""
     nested = Path(workspace) / VIEW_NAME
-    if not nested.exists() and not nested.is_symlink():
+    if not nested.exists() and not _is_link(nested):
         return
-    if nested.is_symlink() or _looks_like_view(nested):
+    if _is_link(nested) or _looks_like_view(nested):
         _remove_tree(nested)
 
 
@@ -187,19 +233,26 @@ def _link(link: Path, target: Path) -> None:
     view = link.parent
     if _inside(view, target):
         raise RuntimeError("Refusing a .kerniq-view link that contains the view.")
-    if link.is_symlink():
+    if _is_link(link):
         try:
             if _resolved(link) == _resolved(target):
                 return
         except OSError:
             pass
-        link.unlink()
+        _unlink_link(link)
     elif link.exists():
         if _looks_like_view(link) or link.name in ROOTS:
             _remove_tree(link)
         else:
             return
-    link.symlink_to(target, target_is_directory=True)
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError:
+        # Windows without the symlink privilege (WinError 1314) still gets a
+        # working view: directory junctions need no privileges.
+        if os.name != "nt" or not target.is_dir():
+            raise
+        _make_junction(link, target)
 
 
 def ensure_view(workspace, *, attachments: Path | None = None, downloads: Path | None = None) -> Path:

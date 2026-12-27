@@ -352,7 +352,7 @@ def test_context_keeps_goal_and_compacts(tmp_path):
 
     from importlib.machinery import SourceFileLoader
 
-    plug_path = Path(__file__).resolve().parents[2] / "plugins" / "context_compact" / "main.py"
+    plug_path = Path(__file__).resolve().parents[2] / "optional" / "base" / "context_compact" / "main.py"
     mod = SourceFileLoader("ctx_compact_test", str(plug_path)).load_module()
     comp = mod.PluginImpl()
     comp.cfg_keep_last = 4

@@ -9,6 +9,7 @@ import pytest
 from Kerniq.security.command_guard import assess_command
 from Kerniq.security.policy import PolicyDecision, SecurityPolicy
 from Kerniq.tools.filesystem import FileSystemTools
+from link_helpers import requires_symlinks
 
 
 @pytest.mark.parametrize(
@@ -60,6 +61,7 @@ def test_blacklist_ignores_inserted_spaces(tmp_path):
     assert policy.check_terminal_command("rm  -rf /tmp") == PolicyDecision.DENY
 
 
+@requires_symlinks
 def test_symlink_escape_is_denied(tmp_path):
     workspace = tmp_path / "ws"
     workspace.mkdir()
@@ -93,6 +95,7 @@ def test_missing_cwd_names_the_directory(tmp_path):
     assert "missing-dir" in (result.human_readable or "")
 
 
+@requires_symlinks
 def test_open_host_skips_the_symlink_gate(tmp_path):
     from Kerniq.tools.packs.terminal.tools import TerminalTools
 

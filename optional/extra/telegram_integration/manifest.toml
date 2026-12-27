@@ -1,0 +1,20 @@
+# Kerniq plugin manifest - unified format (Kerniq 0.1.12+).
+# All Kerniq plugins are developed by DimVerse with Kerniq.
+
+
+plugin_id = "telegram_integration"
+name = "Telegram Integration"
+version = "0.2.1"
+api_version = "1.0"
+manifest_version = "1.0"
+entry_point = "main.PluginImpl"
+description = "Telegram bot interface for Kerniq — alternative user channel, not a separate agent."
+author = "DimVerse with Kerniq"
+license = "MIT"
+kerniq_version = ">=0.1.0"
+capabilities = ["ui"]
+permissions = ["filesystem_read", "filesystem_write"]
+dependencies = []
+
+[tools]
+expose_to_agent = false

@@ -140,7 +140,7 @@ def _project_workspace(project_root: Path) -> Optional[Path]:
         return None
     if not rel.parts:
         return None
-    if rel.parts[0] in {"src", "plugins", "tests", "config", ".git"}:
+    if rel.parts[0] in {"src", "plugins", "tests", "docs", "scripts", "optional", ".git"}:
         return None
     return path
 
@@ -218,7 +218,7 @@ def _purge_project_state(project_root: Path) -> List[str]:
                 cleaned.append(f"{p} (kept: outside the project)")
                 continue
             rel = Path(p.name)
-        if not rel.parts or rel.parts[0] in {"src", "plugins", "tests", "config", ".git"}:
+        if not rel.parts or rel.parts[0] in {"src", "plugins", "tests", "docs", "scripts", "optional", ".git"}:
             cleaned.append(f"{p} (kept: inside {rel.parts[0] if rel.parts else 'root'})")
             continue
         line = _remove_dir(p)

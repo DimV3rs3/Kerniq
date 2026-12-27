@@ -22,6 +22,37 @@ PLUGINS_FILE = "plugins.json"
 LEGACY_MAIN = "ui_settings.json"
 LEGACY_TOOLS = "tool_settings.json"
 _LOCK = threading.RLock()
+_local = threading.local()
+
+
+def direct_files():
+    """Read and write the JSON files even when a database is bound.
+
+    Binding and unbinding copy between the files and the database. Those
+    copies must not be sent back into the database.
+    """
+
+    class _Direct:
+        def __enter__(self):
+            self._prev = bool(getattr(_local, "direct", False))
+            _local.direct = True
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            _local.direct = self._prev
+            return False
+
+    return _Direct()
+
+
+def _database_on(state_dir: Path | str, name: str) -> bool:
+    if getattr(_local, "direct", False):
+        return False
+    if name not in {MAIN_FILE, TOOLS_FILE, PLUGINS_FILE}:
+        return False
+    from Kerniq.storage.binding import active
+
+    return active(state_dir)
 
 
 def state_root(state_dir: Path | str, *, create: bool = False) -> Path:
@@ -47,6 +78,12 @@ def settings_path(state_dir: Path | str) -> Path:
 
 
 def read_state_file(state_dir: Path | str, name: str) -> dict[str, Any]:
+    if _database_on(state_dir, name):
+        from Kerniq.storage.binding import read_state_document
+
+        found = read_state_document(state_dir, name)
+        if isinstance(found, dict):
+            return found
     root = state_root(state_dir)
     with _LOCK:
         _import_legacy_main(root)
@@ -55,6 +92,11 @@ def read_state_file(state_dir: Path | str, name: str) -> dict[str, Any]:
 
 
 def write_state_file(state_dir: Path | str, name: str, data: dict[str, Any]) -> None:
+    if _database_on(state_dir, name):
+        from Kerniq.storage.binding import write_state_document
+
+        if write_state_document(state_dir, name, data if isinstance(data, dict) else {}):
+            return
     path = state_file(state_dir, name)
     with _LOCK:
         _write(path, data)

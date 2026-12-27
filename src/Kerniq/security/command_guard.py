@@ -82,6 +82,12 @@ def assess_command(command: str, *, allow_network: bool = False, host_freedom: b
     destroyed = destructive_reason(cmd)
     if destroyed:
         return CommandVerdict(False, destroyed)
+    if host_freedom:
+        # Host freedom is literally unbound hands for the model: everything
+        # except the pattern-matched system-destruction classes above is
+        # allowed. The checks below exist to stop a confined shell from
+        # escaping its policy; with an open host there is nothing to escape.
+        return CommandVerdict(True, "")
     if _ENCODED.search(cmd) or _NESTED_PS_ENC.search(cmd):
         return CommandVerdict(
             False,
@@ -107,8 +113,6 @@ def assess_command(command: str, *, allow_network: bool = False, host_freedom: b
         return CommandVerdict(False, blocked)
     if _OBFUSCATION.search(cmd):
         return CommandVerdict(False, "Obfuscated command construction is denied")
-    if host_freedom:
-        return CommandVerdict(True, "")
     locked = confined_reason(cmd)
     if locked:
         return CommandVerdict(False, locked)

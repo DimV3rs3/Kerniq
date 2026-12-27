@@ -1,5 +1,7 @@
 # Writing a plugin
 
+Language: **English** | [Русский](../ru/plugins/development.md)
+
 A plugin is one directory under `plugins/`. Another person can copy that folder in. Kerniq discovers it. Nothing in the core imports a plugin by name.
 
 ```
@@ -30,7 +32,7 @@ tools = true
 expose_to_agent = false
 ```
 
-`expose_to_agent` applies to every tool loaded from `tools/`. `false` is the default when the block is missing. Set it to `true` only when the model should be able to call those commands. A hidden tool is still registered, so the plugin can call it. It is omitted from the model prompt, the CLI tool list, and MCP.
+`expose_to_agent` applies to every tool loaded from `tools/`. `false` is the default when the block is missing. Set it to `true` only when the model should be able to call those commands. A hidden tool is still registered, so the plugin can call it. It is omitted from the model prompt, the CLI tool list, and MCP. An exposed plugin tool is in the main tool list. MCP tools are not: the model calls `view_mcps`, then `import_mcp_tools` for one server, and that chat alone sees `mcp.<server>.<tool>`.
 
 ## Plugin class
 

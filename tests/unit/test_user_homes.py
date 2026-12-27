@@ -19,6 +19,7 @@ from Kerniq.server.homes import (
     user_home,
     users_root,
 )
+from link_helpers import is_link, make_link
 
 
 def test_two_users_cannot_see_each_other(tmp_path):
@@ -53,7 +54,7 @@ def test_symlink_cannot_leave_the_user_folder(tmp_path):
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "secret.txt").write_text("hidden", encoding="utf-8")
-    (home / "workspace" / "link").symlink_to(outside)
+    make_link(home / "workspace" / "link", outside)
     with pytest.raises(PermissionError):
         logical_path("/workspace/link/secret.txt", home)
     with pytest.raises(PermissionError):
@@ -157,7 +158,7 @@ def test_user_home_has_a_view_downloads_and_its_own_venv(tmp_path):
     assert (home / ".kerniq-venv").is_dir()
     view = home / ".kerniq-view"
     assert view.is_dir()
-    assert (view / "workspace").is_symlink()
+    assert is_link(view / "workspace")
     assert (view / "downloads").resolve() == (home / "downloads").resolve()
 
 
@@ -166,7 +167,7 @@ def test_empty_server_root_prefers_the_kerniq_home(tmp_path, monkeypatch):
     monkeypatch.setattr("Kerniq.server.homes.SERVER_USERS_ROOT", preferred)
     home = user_home(tmp_path / "state", "abc", {"prefer_server_root": True})
     assert home.parent == preferred.resolve()
-    assert (home / ".kerniq-view" / "workspace").is_symlink()
+    assert is_link(home / ".kerniq-view" / "workspace")
 
 
 def test_local_providers_need_debug_in_server_mode():

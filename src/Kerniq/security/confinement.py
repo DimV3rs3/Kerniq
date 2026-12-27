@@ -41,8 +41,13 @@ def os_write_forbidden(path: Path | str) -> str | None:
     posix = resolved.as_posix()
     if posix in {"/", "/."} or re.fullmatch(r"[A-Za-z]:/", posix):
         return "Refusing to change the filesystem root."
+    # A POSIX-style request like ``/etc/passwd`` must stay denied on Windows,
+    # where it would otherwise resolve to a drive-relative ``E:\etc\...``.
+    raw_posix = str(path or "").replace("\\", "/")
     for root in OS_WRITE_PREFIXES:
         if posix == root or posix.startswith(root + "/"):
+            return "Refusing to change operating-system files."
+        if raw_posix == root or raw_posix.startswith(root + "/"):
             return "Refusing to change operating-system files."
     windows = str(resolved).replace("/", "\\").lower()
     for marker in ("\\windows\\", "\\system32\\", "\\syswow64\\"):

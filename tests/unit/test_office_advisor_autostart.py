@@ -1,4 +1,7 @@
-"""Office documents, local model advice, and UI autostart."""
+"""Core plugin-distribution and autostart behaviour.
+
+Plugin-specific tests live inside their own plugins/ folders.
+"""
 
 from __future__ import annotations
 
@@ -26,80 +29,6 @@ def _load(path: Path, name: str):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
-
-
-def test_office_roundtrip_and_plain_text_refusal(tmp_path):
-    engine = _load(_catalog_file("catalog/Kerniq-office/engine.py"), "office_engine_test")
-    docx = tmp_path / "note.docx"
-    created = engine.create_document(docx, {
-        "paragraphs": [
-            {"text": "Title", "style": "Heading1", "font": "Calibri", "size_pt": 18, "bold": True},
-            {"text": "Body", "font": "Times New Roman", "size_pt": 12},
-        ],
-        "tables": [{"cells": [["A", "B"], ["C", "D"]]}],
-    })
-    assert created["tables"][0]["n"] == 1
-    assert created["tables"][0]["rows"] == 2 and created["tables"][0]["cols"] == 2
-    assert created["paragraphs"][0]["style"] == "Heading1"
-    assert created["paragraphs"][0]["font"] == "Calibri"
-    assert created["paragraphs"][0]["size_pt"] == 18
-    edited = engine.edit_document(docx, [
-        {"op": "set_cell", "table": 1, "row": 2, "col": 2, "text": "Z", "font": "Calibri", "size_pt": 14, "bold": True},
-        {"op": "set_paragraph", "index": 2, "text": "Changed", "style": "Heading2", "font": "Calibri", "size_pt": 13},
-        {"op": "add_paragraph", "text": "After", "style": "Normal"},
-    ])
-    assert edited["tables"][0]["cells"][1][1] == "Z"
-    assert edited["paragraphs"][1]["text"] == "Changed"
-    assert edited["paragraphs"][1]["style"] == "Heading2"
-    assert any(item["text"] == "After" for item in edited["paragraphs"])
-
-    odt = tmp_path / "note.odt"
-    engine.create_document(odt, {"paragraphs": [{"text": "Hi", "style": "Title", "font": "Liberation Sans", "size_pt": 20}], "tables": [{"cells": [["1"]]}]})
-    seen = engine.read_document(odt)
-    assert seen["tables"][0]["n"] == 1
-    assert seen["paragraphs"][0]["style"] == "Title"
-    changed = engine.edit_document(odt, [{"op": "set_cell", "table": 1, "row": 1, "col": 1, "text": "9", "bold": True}])
-    assert changed["tables"][0]["cells"][0][0] == "9"
-
-    xlsx = tmp_path / "book.xlsx"
-    engine.create_document(xlsx, {"sheets": [{"name": "Sheet1", "cells": [{"row": 1, "col": 1, "value": "Name", "bold": True, "font": "Calibri", "size_pt": 12}]}]})
-    sheet = engine.edit_document(xlsx, [{"op": "set_sheet_cell", "sheet": "Sheet1", "row": 2, "col": 1, "value": 5}])
-    values = {(cell["row"], cell["col"]): cell["value"] for cell in sheet["sheets"][0]["cells"]}
-    assert values[(1, 1)] == "Name"
-    assert values[(2, 1)] == 5
-
-    pptx = tmp_path / "deck.pptx"
-    engine.create_document(pptx, {"slides": [{"title": "One", "body": "Hello", "font": "Calibri"}]})
-    slides = engine.edit_document(pptx, [{"op": "add_slide", "title": "Two", "body": "More"}])
-    assert [item["title"] for item in slides["slides"]] == ["One", "Two"]
-
-    ods = tmp_path / "book.ods"
-    engine.create_document(ods, {"sheets": [{"name": "Data", "cells": [{"row": 1, "col": 2, "value": "q"}]}]})
-    ods_row = engine.read_document(ods)
-    assert ods_row["sheets"][0]["cells"][0]["value"] == "q"
-    odp = tmp_path / "deck.odp"
-    engine.create_document(odp, {"slides": [{"title": "Slide", "body": "Body"}]})
-    assert engine.read_document(odp)["slides"][0]["title"] == "Slide"
-
-    try:
-        engine.create_document(tmp_path / "old.doc", {})
-    except engine.OfficeError as exc:
-        assert "legacy" in str(exc).lower() or ".docx" in str(exc)
-    else:
-        raise AssertionError("legacy doc was accepted")
-
-    fs = FileSystemTools(str(tmp_path))
-    reg = ToolRegistry()
-    for tool in fs.get_tools():
-        reg.register_tool(tool)
-
-    async def refuse():
-        created_file = await reg.get_tool("create_file").execute({"path": "bad.docx", "content": "x", "tool_call_id": "1"}, None)
-        assert created_file.status == "error"
-        assert "office" in created_file.human_readable.lower()
-        assert not (tmp_path / "bad.docx").exists()
-
-    asyncio.run(refuse())
 
 
 def test_model_advice_presets_stay_local():
@@ -144,7 +73,14 @@ def test_catalog_plugins_are_offered(tmp_path):
         manager = PluginManager(lambda: PluginContext(logger=None, config=None, event_bus=None, tool_registry=registry))
         await manager.discover_and_load(tmp_path)
         offered = {spec["function"]["name"] for spec in registry.get_tools_for_model()}
-        assert {"office_inspect", "office_read", "office_create", "office_edit", "model_advice"} <= offered
+        visible = {
+            tool.name for tool in registry.list_tools()
+            if tool.name in {"office_inspect", "model_advice"} and getattr(tool, "agent_visible", True)
+        }
+        assert visible <= offered
+        assert {"office_inspect", "office_read", "office_create", "office_edit", "model_advice"} <= {
+            tool.name for tool in registry.list_tools()
+        }
         await manager.shutdown_all()
 
     asyncio.run(go())

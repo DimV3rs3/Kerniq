@@ -1,0 +1,20 @@
+# Kerniq plugin manifest - unified format (Kerniq 0.1.12+).
+# All Kerniq plugins are developed by DimVerse with Kerniq.
+
+
+plugin_id = "plugin_context_compact"
+name = "Context Compact"
+version = "0.4.1"
+api_version = "1.0"
+manifest_version = "1.0"
+entry_point = "main.PluginImpl"
+description = "Writes a system handoff near the context limit and keeps the last user message"
+author = "DimVerse with Kerniq"
+license = "MIT"
+kerniq_version = ">=0.1.0"
+capabilities = ["context"]
+permissions = []
+dependencies = []
+
+[tools]
+expose_to_agent = false

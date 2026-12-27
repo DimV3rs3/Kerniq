@@ -59,6 +59,17 @@ def test_uninstall_drops_project_workspace_not_an_external_one(tmp_path):
     assert not (project2 / "state").exists()
 
 
+def test_interface_scale_is_clamped():
+    from Kerniq.settings.ui_store import InterfaceSettings
+
+    row = InterfaceSettings(ui_scale=40, code_scale=900)
+    assert row.ui_scale == 70
+    assert row.code_scale == 220
+    row = InterfaceSettings(ui_scale="130", code_scale=None)
+    assert row.ui_scale == 130
+    assert row.code_scale == 100
+
+
 def test_uninstall_stops_the_ui_process_and_not_itself(tmp_path):
     from Kerniq.devtools import uninstall as u
 
@@ -222,7 +233,7 @@ def test_a_partial_save_keeps_the_other_plugin_fields(tmp_path):
 
 
 def test_language_pack_rejects_a_broken_file():
-    path = Path(__file__).resolve().parents[2] / "plugins" / "web_ui" / "langpacks.py"
+    path = Path(__file__).resolve().parents[2] / "optional" / "base" / "web_ui" / "langpacks.py"
     spec = importlib.util.spec_from_file_location("kerniq_langpacks_test", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)

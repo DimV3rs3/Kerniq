@@ -1,0 +1,19 @@
+# Optional runtime dependencies for the CIE plugin.
+#
+# The core Win32 layer (ctypes) needs nothing. Higher layers degrade
+# gracefully when their dependency is missing (tools report a clear
+# *_UNAVAILABLE error instead of crashing the engine):
+#
+#   uiautomation            — UIA semantic layer (stage 2): computer.find/inspect,
+#                             semantic_* actions
+#   winrt-* packages        — OCR (stage 7): computer.ocr via Windows.Media.Ocr
+#   Pillow (+numpy)         — PNG screenshots, local image comparison (stage 7)
+#
+# Model provider tokens (e.g. LM Studio) are read from the environment only
+# (LM_API_TOKEN) and are never written to disk by the plugin.
+uiautomation>=2.0
+winrt-Windows.Media.Ocr>=3.0
+winrt-Windows.Graphics.Imaging>=3.0
+winrt-Windows.Storage.Streams>=3.0
+winrt-Windows.Globalization>=3.0
+Pillow>=10.0

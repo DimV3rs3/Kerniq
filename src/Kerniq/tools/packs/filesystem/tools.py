@@ -206,6 +206,57 @@ def _office_refusal(path: pathlib.Path) -> str | None:
     )
 
 
+def _total_folder_size(folder: pathlib.Path) -> int | None:
+    """Sum of every file inside a folder, errors tolerated (Windows/Linux)."""
+    total = 0
+    seen = False
+    try:
+        for root, dirs, files in os.walk(folder):
+            dirs[:] = [name for name in dirs if name != ".kerniq-view"]
+            for name in files:
+                try:
+                    total += (pathlib.Path(root) / name).stat().st_size
+                    seen = True
+                except OSError:
+                    continue
+        return total if seen else 0
+    except OSError:
+        return None
+
+
+def _sniff_encoding(file: pathlib.Path) -> str:
+    """Best-effort encoding label for a file: BOM first, then UTF-8 validation."""
+    try:
+        head = file.read_bytes()
+    except OSError:
+        return "unknown"
+    if head.startswith(b"\xef\xbb\xbf"):
+        return "utf-8-sig"
+    if head.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return "utf-16"
+    try:
+        head.decode("utf-8")
+        return "utf-8"
+    except UnicodeDecodeError:
+        return "unknown"
+
+
+def _count_lines(file: pathlib.Path) -> int | None:
+    """Lines of a text file, counted as the module spec describes (by newline).
+
+    ``None`` means the file was too large or unreadable, not zero.
+    """
+    try:
+        if file.stat().st_size > 20_000_000:
+            return None
+        data = file.read_bytes()
+    except OSError:
+        return None
+    if not data:
+        return 0
+    return len(data.decode("utf-8", errors="replace").splitlines())
+
+
 class FileSystemToolBase(Tool):
     _PLAN_NAMES = frozenset({
         "file_exists",
@@ -259,6 +310,8 @@ class FileSystemToolBase(Tool):
             "list_directory": "dirs listed",
             "get_file_info": "info reads",
             "search_code": "code searches",
+            "replace_code": "code replacements",
+            "insert_file": "lines inserted",
             "view_image": "images viewed",
             "zip": "archives packed",
             "unzip": "archives unpacked",
@@ -308,6 +361,8 @@ class FileSystemToolBase(Tool):
             "write_file": "medium",
             "create_file": "medium",
             "edit_file": "medium",
+            "replace_code": "medium",
+            "insert_file": "medium",
             "move_file": "medium",
             "unzip": "medium",
             "zip": "medium",
@@ -416,7 +471,8 @@ class FileSystemToolBase(Tool):
         return ""
 
     _DATA_EDIT = frozenset({
-        "write_file", "create_file", "edit_file", "create_directory", "move_file", "zip",
+        "write_file", "create_file", "edit_file", "replace_code", "insert_file",
+        "create_directory", "move_file", "zip",
     })
 
     def _shown_path(self, path: pathlib.Path) -> str | None:
@@ -495,7 +551,7 @@ class FileSystemToolBase(Tool):
                 raise PermissionError("Access denied")
             writing = self.name in {
                 "write_file", "create_file", "edit_file", "delete_file", "create_directory",
-                "move_file",
+                "move_file", "replace_code", "insert_file",
             } if write is None else bool(write)
             if writing:
                 from Kerniq.server.homes import write_blocked_reason
@@ -523,12 +579,14 @@ class FileSystemToolBase(Tool):
                 raise PermissionError("Access denied")
             writing = self.name in {
                 "write_file", "create_file", "edit_file", "delete_file", "create_directory",
-                "move_file",
+                "move_file", "replace_code", "insert_file",
             } if write is None else bool(write)
             if writing:
                 from Kerniq.security.confinement import os_write_forbidden
 
-                blocked_os = os_write_forbidden(target)
+                # Check the request as typed too: on Windows a POSIX-style
+                # ``/etc/...`` path would otherwise resolve drive-relative.
+                blocked_os = os_write_forbidden(raw) or os_write_forbidden(target)
                 if blocked_os:
                     raise PermissionError(blocked_os)
             if must_exist and not target.exists():
@@ -541,7 +599,7 @@ class FileSystemToolBase(Tool):
             raise PermissionError("Access denied")
         writing = self.name in {
             "write_file", "create_file", "edit_file", "delete_file", "create_directory",
-            "move_file", "zip",
+            "move_file", "zip", "replace_code", "insert_file",
         } if write is None else bool(write)
         bucket = self._bucket_of(target)
         if bucket in {"attachments", "downloads"}:
@@ -685,8 +743,23 @@ class ReadFileTool(FileSystemToolBase):
         return {
             "type": "object",
             "properties": {
-                "path": {"type": "string"},
+                "path": {"type": "string", "description": "File to read, relative to the workspace."},
+                "start_line": {
+                    "type": "integer",
+                    "default": 0,
+                    "description": "0-based index of the first line to return.",
+                },
+                "lines": {
+                    "type": "integer",
+                    "default": 100,
+                    "description": "How many lines to return. Ignored when read_all=true.",
+                },
                 "max_bytes": {"type": "integer", "default": 200000},
+                "read_all": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Return every line. The overall byte cap still applies.",
+                },
             },
             "required": ["path"],
         }
@@ -715,19 +788,45 @@ class ReadFileTool(FileSystemToolBase):
                     ),
                 )
             max_bytes = int(arguments.get("max_bytes", self.cfg_max_bytes))
+            start_line = int(arguments.get("start_line", 0) or 0)
+            lines_wanted = int(arguments.get("lines", 100) or 0)
+            read_all = bool(arguments.get("read_all", False))
             data = path.read_bytes()
             truncated = len(data) > max_bytes
             if truncated:
                 data = data[:max_bytes]
             content = data.decode("utf-8", errors="replace")
-            note = "\n...[truncated]" if truncated else ""
-            text = content + note
+            notes: List[str] = []
+            if truncated:
+                notes.append("...[truncated: byte cap]")
+            lines_total = len(content.splitlines())
+            lines_returned = lines_total
+            if not read_all and start_line >= 0:
+                all_lines = content.splitlines()
+                if lines_wanted > 0:
+                    window = all_lines[start_line : start_line + lines_wanted]
+                else:
+                    window = all_lines[start_line:]
+                lines_returned = len(window)
+                text = "\n".join(window)
+                if start_line > 0 or len(all_lines) > start_line + lines_wanted:
+                    last = min(start_line + lines_wanted, len(all_lines)) if lines_wanted > 0 else len(all_lines)
+                    notes.append(f"...[truncated: lines {start_line + 1}-{last} of {len(all_lines)}]")
+            else:
+                text = content
+            note = ("\n" + "\n".join(notes)) if notes else ""
             return ToolResult(
                 tool_call_id=call_id,
                 tool_id=self.tool_id,
                 status="success",
-                output={"content": text, "truncated": truncated, "size": path.stat().st_size},
-                human_readable=text,
+                output={
+                    "content": text + note,
+                    "truncated": bool(notes),
+                    "size": path.stat().st_size,
+                    "lines_total": lines_total,
+                    "lines_returned": lines_returned,
+                },
+                human_readable=text + note,
             )
         except Exception as e:
             return self._create_error_result(call_id, str(e), "FS_ERROR")
@@ -1165,8 +1264,8 @@ class ListDirectoryTool(FileSystemToolBase):
         return "dirs listed"
     def __init__(self, workspace: pathlib.Path):
         super().__init__(workspace)
-        self.cfg_default_max_depth = 5
-        self.cfg_default_max_entries = 500
+        self.cfg_default_max_depth = 3
+        self.cfg_default_max_entries = 50
         self._cfg_keys = ("default_max_depth", "default_max_entries")
 
     def settings_schema(self) -> SettingsSchema | None:
@@ -1179,16 +1278,16 @@ class ListDirectoryTool(FileSystemToolBase):
                     key="default_max_depth",
                     label="Default max depth (recursive)",
                     type=SettingType.INT,
-                    default=5,
+                    default=3,
                     minimum=0,
                     maximum=50,
-                    description="Used when the model omits max_depth",
+                    description="Used when the model omits depth",
                 ),
                 SettingField(
                     key="default_max_entries",
-                    label="Default max entries",
+                    label="Default max entities",
                     type=SettingType.INT,
-                    default=500,
+                    default=50,
                     minimum=1,
                     maximum=10000,
                 ),
@@ -1216,7 +1315,9 @@ class ListDirectoryTool(FileSystemToolBase):
         return (
             "Lists files. '.' is the link view: workspace, attachments, and downloads. "
             "workspace/file.txt, ./file.txt, and file.txt are the same workspace file. "
-            "Set recursive=true to walk a directory (with optional max_depth)."
+            "recursive defaults to true; depth limits recursion (default 3). "
+            "Metadata is opt-in: show_modified, show_size, show_file_size, show_line_count, "
+            "show_type, directories_only. max_entities caps files+directories together."
         )
 
     @property
@@ -1225,9 +1326,15 @@ class ListDirectoryTool(FileSystemToolBase):
             "type": "object",
             "properties": {
                 "path": {"type": "string", "default": "."},
-                "recursive": {"type": "boolean", "default": False},
-                "max_depth": {"type": "integer", "default": 5},
-                "max_entries": {"type": "integer", "default": 500},
+                "recursive": {"type": "boolean", "default": True},
+                "depth": {"type": "integer", "default": 3, "description": "Recursion depth; legacy name: max_depth"},
+                "max_entities": {"type": "integer", "default": 50, "description": "Max files+directories together; legacy name: max_entries"},
+                "directories_only": {"type": "boolean", "default": False},
+                "show_modified": {"type": "boolean", "default": False},
+                "show_size": {"type": "boolean", "default": False, "description": "File size; folders report the total size of their content"},
+                "show_file_size": {"type": "boolean", "default": False},
+                "show_line_count": {"type": "boolean", "default": False},
+                "show_type": {"type": "boolean", "default": False},
             },
             "required": [],
         }
@@ -1259,24 +1366,67 @@ class ListDirectoryTool(FileSystemToolBase):
             if not path.is_dir():
                 return self._create_error_result(call_id, f"Not a directory: {path_str}", "FS_ERROR")
 
-            recursive = bool(arguments.get("recursive", False))
-            max_depth = int(arguments.get("max_depth", self.cfg_default_max_depth))
-            max_entries = int(arguments.get("max_entries", self.cfg_default_max_entries))
+            recursive = bool(arguments.get("recursive", True))
+            if "depth" in arguments:
+                max_depth = int(arguments.get("depth"))
+            elif "max_depth" in arguments:
+                max_depth = int(arguments.get("max_depth"))
+            else:
+                max_depth = self.cfg_default_max_depth
+            if "max_entities" in arguments:
+                max_entries = int(arguments.get("max_entities"))
+            elif "max_entries" in arguments:
+                max_entries = int(arguments.get("max_entries"))
+            else:
+                max_entries = self.cfg_default_max_entries
+            directories_only = bool(arguments.get("directories_only", False))
+            show_modified = bool(arguments.get("show_modified", False))
+            show_size = bool(arguments.get("show_size", False))
+            show_file_size = bool(arguments.get("show_file_size", False))
+            show_line_count = bool(arguments.get("show_line_count", False))
+            show_type = bool(arguments.get("show_type", False))
             entries: List[Dict[str, Any]] = []
+
+            def _decorate(item: pathlib.Path, is_dir: bool) -> Dict[str, Any]:
+                extra: Dict[str, Any] = {}
+                if show_modified:
+                    try:
+                        from datetime import datetime
+
+                        extra["modified"] = datetime.fromtimestamp(
+                            item.stat().st_mtime
+                        ).isoformat(timespec="seconds")
+                    except OSError:
+                        extra["modified"] = None
+                if show_size and is_dir:
+                    extra["size"] = _total_folder_size(item)
+                if show_file_size and not is_dir:
+                    try:
+                        extra["file_size"] = item.stat().st_size
+                    except OSError:
+                        extra["file_size"] = None
+                if show_line_count and not is_dir:
+                    extra["lines"] = _count_lines(item)
+                if show_type and not is_dir:
+                    extra["ext"] = item.suffix.lstrip(".") or None
+                return extra
 
             if not recursive:
                 for f in sorted(path.iterdir(), key=lambda p: p.name):
+                    is_dir = f.is_dir()
+                    if directories_only and not is_dir:
+                        continue
                     rel = self._shown_path(f)
                     if rel is None:
                         continue
-                    entries.append(
-                        {
-                            "name": f.name,
-                            "path": rel,
-                            "type": "dir" if f.is_dir() else "file",
-                            "size": f.stat().st_size if f.is_file() else None,
-                        }
-                    )
+                    entry: Dict[str, Any] = {
+                        "name": f.name,
+                        "path": rel,
+                        "type": "dir" if is_dir else "file",
+                        "size": f.stat().st_size if f.is_file() else None,
+                    }
+                    entry.update(_decorate(f, is_dir))
+                    entries.append(entry)
                     if len(entries) >= max_entries:
                         break
             else:
@@ -1290,25 +1440,44 @@ class ListDirectoryTool(FileSystemToolBase):
                         continue
                     for name in sorted(dirs) + sorted(files):
                         item = root_path / name
+                        is_dir = item.is_dir()
+                        if directories_only and not is_dir:
+                            continue
                         rel = self._shown_path(item)
                         if rel is None:
                             continue
-                        entries.append(
-                            {
-                                "name": name,
-                                "path": rel,
-                                "type": "dir" if item.is_dir() else "file",
-                                "depth": depth,
-                                "size": item.stat().st_size if item.is_file() else None,
-                            }
-                        )
+                        entry = {
+                            "name": name,
+                            "path": rel,
+                            "type": "dir" if is_dir else "file",
+                            "depth": depth,
+                            "size": item.stat().st_size if item.is_file() else None,
+                        }
+                        entry.update(_decorate(item, is_dir))
+                        entries.append(entry)
                         if len(entries) >= max_entries:
                             break
                     if len(entries) >= max_entries:
                         break
 
             truncated = len(entries) >= max_entries
-            lines = [f"{'d' if e['type']=='dir' else 'f'} {e['path']}" for e in entries]
+
+            def _fmt(e: Dict[str, Any]) -> str:
+                line = f"{'d' if e['type']=='dir' else 'f'} {e['path']}"
+                extras = []
+                if e.get("ext"):
+                    extras.append(f"ext={e['ext']}")
+                if "lines" in e and e["lines"] is not None:
+                    extras.append(f"lines={e['lines']}")
+                if "file_size" in e and e["file_size"] is not None:
+                    extras.append(f"size={e['file_size']}")
+                elif show_size and e["type"] == "dir" and e.get("size") is not None:
+                    extras.append(f"size={e['size']}")
+                if e.get("modified"):
+                    extras.append(f"modified={e['modified']}")
+                return line + (" (" + ", ".join(extras) + ")" if extras else "")
+
+            lines = [_fmt(e) for e in entries]
             hr = f"Listing {path_str} ({len(entries)} entries"
             if truncated:
                 hr += ", truncated"
@@ -1335,13 +1504,28 @@ class GetFileInfoTool(FileSystemToolBase):
 
     @property
     def description(self) -> str:
-        return "Returns metadata about a file or directory (size, mtime, type)."
+        return (
+            "Returns metadata about a file or directory. Every metadata flag is independent: "
+            "show_modified, show_size, show_line_count, show_file_size, show_type, show_encoding."
+        )
 
     @property
     def input_schema(self) -> Dict[str, Any]:
         return {
             "type": "object",
-            "properties": {"path": {"type": "string"}},
+            "properties": {
+                "path": {"type": "string"},
+                "show_modified": {"type": "boolean", "default": True},
+                "show_size": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "File size; for a directory the total size of its content",
+                },
+                "show_line_count": {"type": "boolean", "default": True},
+                "show_file_size": {"type": "boolean", "default": True},
+                "show_type": {"type": "boolean", "default": True},
+                "show_encoding": {"type": "boolean", "default": False},
+            },
             "required": ["path"],
         }
 
@@ -1350,13 +1534,29 @@ class GetFileInfoTool(FileSystemToolBase):
         try:
             path = self._safe_path(arguments["path"], must_exist=True)
             st = path.stat()
-            info = {
-                "path": arguments["path"],
-                "type": "dir" if path.is_dir() else "file",
-                "size": st.st_size,
-                "mtime": st.st_mtime,
-                "mode": oct(st.st_mode),
-            }
+            is_dir = path.is_dir()
+            show_modified = bool(arguments.get("show_modified", True))
+            show_size = bool(arguments.get("show_size", True))
+            show_line_count = bool(arguments.get("show_line_count", True))
+            show_file_size = bool(arguments.get("show_file_size", True))
+            show_type = bool(arguments.get("show_type", True))
+            show_encoding = bool(arguments.get("show_encoding", False))
+            info: Dict[str, Any] = {"path": arguments["path"]}
+            if show_type:
+                info["type"] = "dir" if is_dir else "file"
+                info["mode"] = oct(st.st_mode)
+            if show_modified:
+                info["mtime"] = st.st_mtime
+            if show_size:
+                info["size"] = _total_folder_size(path) if is_dir else st.st_size
+            if show_file_size and not is_dir:
+                info["file_size"] = st.st_size
+            if show_line_count and not is_dir:
+                info["lines"] = _count_lines(path)
+            if show_type and not is_dir:
+                info["ext"] = path.suffix.lstrip(".") or None
+            if show_encoding and not is_dir:
+                info["encoding"] = _sniff_encoding(path)
             return ToolResult(
                 tool_call_id=call_id,
                 tool_id=self.tool_id,
@@ -1416,12 +1616,14 @@ class SearchCodeTool(FileSystemToolBase):
         return {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "Text or simple substring to find"},
+                "query": {"type": "string", "description": "Text or simple substring to find (alias: search)"},
+                "search": {"type": "string", "description": "Text to find; same as query"},
                 "path": {"type": "string", "description": "Subdirectory relative to workspace", "default": "."},
                 "max_matches": {"type": "integer", "default": 50},
+                "case_sensitive": {"type": "boolean", "default": False},
                 "glob": {"type": "string", "description": "Optional filename filter e.g. *.py", "default": "*"},
             },
-            "required": ["query"],
+            "required": [],
         }
 
     def settings_schema(self):
@@ -1446,12 +1648,14 @@ class SearchCodeTool(FileSystemToolBase):
 
     async def execute(self, arguments: Dict[str, Any], context: Any) -> ToolResult:
         call_id = arguments.get("tool_call_id", "unknown")
-        query = (arguments.get("query") or "").strip()
+        query = (arguments.get("search") or arguments.get("query") or "").strip()
         if not query:
-            return self._create_error_result(call_id, "query is required", "INVALID_ARGS")
+            return self._create_error_result(call_id, "search is required", "INVALID_ARGS")
+        case_sensitive = bool(arguments.get("case_sensitive", False))
         root_rel = arguments.get("path") or "."
         max_matches = int(arguments.get("max_matches") or self.cfg_max_matches)
         glob_pat = arguments.get("glob") or "*"
+        needle = query if case_sensitive else query.lower()
         try:
             root = self._safe_path(root_rel, must_exist=True)
             if root.is_file():
@@ -1482,8 +1686,9 @@ class SearchCodeTool(FileSystemToolBase):
                 except Exception:
                     rel = str(fp)
                 for i, line in enumerate(text.splitlines(), 1):
-                    if query in line:
-                        matches.append({"path": rel, "line": i, "snippet": line.strip()[:200]})
+                    hay = line if case_sensitive else line.lower()
+                    if needle in hay:
+                        matches.append({"path": rel, "line": i, "snippet": line})
                         if len(matches) >= max_matches:
                             break
             hr_lines = [f"{m['path']}:{m['line']}: {m['snippet']}" for m in matches]
@@ -1499,6 +1704,267 @@ class SearchCodeTool(FileSystemToolBase):
         except Exception as e:
             return self._create_error_result(call_id, str(e), "FS_ERROR")
 
+
+
+class ReplaceCodeTool(FileSystemToolBase):
+    """Find exact text in one file and replace it (module 6: replace_code).
+
+    ``replace_all`` defaults to false: a single, unambiguous match is replaced
+    (the first one, or the ``occurrence``-th). ``start_line`` restricts the
+    search to a part of the file. The replacement never touches other matches
+    unless the model explicitly asks for ``replace_all=true``.
+    """
+
+    def __init__(self, workspace: pathlib.Path):
+        super().__init__(workspace)
+        self.cfg_max_search_chars = 100000
+        self.cfg_max_replacement_chars = 2000000
+
+    def settings_schema(self) -> SettingsSchema | None:
+        return SettingsSchema(
+            component_id=self.tool_id,
+            component_type="tool",
+            title=self.name,
+            fields=[
+                SettingField(key="max_search_chars", label="Max search length", type=SettingType.INT, default=100000, minimum=1, maximum=1000000),
+                SettingField(key="max_replacement_chars", label="Max replacement length", type=SettingType.INT, default=2000000, minimum=0, maximum=10000000),
+            ],
+        )
+
+    def apply_settings(self, values: dict) -> None:
+        if not values:
+            return
+        if "max_search_chars" in values:
+            self.cfg_max_search_chars = int(values["max_search_chars"])
+        if "max_replacement_chars" in values:
+            self.cfg_max_replacement_chars = int(values["max_replacement_chars"])
+
+    @property
+    def tool_id(self) -> str:
+        return "fs_replace_code"
+
+    @property
+    def name(self) -> str:
+        return "replace_code"
+
+    @property
+    def description(self) -> str:
+        return (
+            "Find exact text in one file and replace it. replace_all defaults to false, "
+            "so only one match changes (the first, or occurrence=N). "
+            "start_line (1-based) limits the search to lines at or after it."
+        )
+
+    @property
+    def input_schema(self) -> Dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "File to change."},
+                "search": {"type": "string", "description": "Exact text to find (case-sensitive)."},
+                "replacement": {"type": "string", "description": "New text; empty string deletes the match."},
+                "start_line": {"type": "integer", "default": 0, "description": "1-based first line to search from; 0 = top."},
+                "occurrence": {"type": "integer", "default": 0, "description": "1-based which match to replace; 0 = first."},
+                "replace_all": {"type": "boolean", "default": False},
+            },
+            "required": ["path", "search"],
+        }
+
+    async def execute(self, arguments: Dict[str, Any], context: Any) -> ToolResult:
+        call_id = arguments.get("tool_call_id", "unknown")
+        try:
+            path = self._safe_path(arguments["path"], must_exist=True)
+            if not path.is_file():
+                return self._create_error_result(call_id, f"Not a file: {arguments['path']}", "FS_ERROR")
+            search = arguments.get("search")
+            if search is None or search == "":
+                return self._create_error_result(call_id, "search is required and must be non-empty", "INVALID_ARGS")
+            search = str(search)
+            if len(search) > self.cfg_max_search_chars:
+                return self._create_error_result(call_id, "search text is too long", "FS_LIMIT")
+            replacement = arguments.get("replacement")
+            replacement = "" if replacement is None else str(replacement)
+            if len(replacement) > self.cfg_max_replacement_chars:
+                return self._create_error_result(call_id, "replacement text is too long", "FS_LIMIT")
+            replace_all = bool(arguments.get("replace_all", False))
+            start_line = int(arguments.get("start_line", 0) or 0)
+            occurrence = int(arguments.get("occurrence", 0) or 0)
+            try:
+                text = path.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                return self._create_error_result(
+                    call_id, f"{arguments['path']} is not valid UTF-8 text; replace_code works on text files only", "FS_ERROR"
+                )
+            total = text.count(search)
+            if total == 0:
+                return self._create_error_result(
+                    call_id, f"The search text was not found in {arguments['path']}", "FS_NOT_FOUND"
+                )
+            if replace_all:
+                updated = text.replace(search, replacement)
+                count = total
+            else:
+                if start_line > 0:
+                    lines = text.split("\n")
+                    if start_line > len(lines):
+                        return self._create_error_result(
+                            call_id, f"start_line {start_line} exceeds the file length ({len(lines)} lines)", "FS_ARG"
+                        )
+                    offset = sum(len(line) + 1 for line in lines[: start_line - 1])
+                else:
+                    offset = 0
+                positions: List[int] = []
+                idx = text.find(search, offset)
+                while idx >= 0:
+                    positions.append(idx)
+                    idx = text.find(search, idx + max(1, len(search)))
+                if not positions:
+                    return self._create_error_result(
+                        call_id, f"No matches at or after line {start_line} of {arguments['path']}", "FS_NOT_FOUND"
+                    )
+                if occurrence > 0:
+                    if occurrence > len(positions):
+                        return self._create_error_result(
+                            call_id,
+                            f"occurrence {occurrence} is out of range; only {len(positions)} match(es) in the searched area",
+                            "FS_ARG",
+                        )
+                    target = positions[occurrence - 1]
+                else:
+                    target = positions[0]
+                updated = text[:target] + replacement + text[target + len(search):]
+                count = 1
+            self._admit(path, updated)
+            path.write_text(updated, encoding="utf-8")
+            hr = f"Replaced {count} of {total} match(es) in {arguments['path']}"
+            if not replace_all and total > 1:
+                hr += "; set replace_all=true or occurrence=N for the others"
+            return ToolResult(
+                tool_call_id=call_id,
+                tool_id=self.tool_id,
+                status="success",
+                output={"mode": "replace_all" if replace_all else "single", "replacements": count, "matches_total": total},
+                human_readable=hr,
+            )
+        except Exception as e:
+            return self._create_error_result(call_id, str(e), "FS_ERROR")
+
+
+class InsertFileTool(FileSystemToolBase):
+    """Insert text after a line, or replace a line range (module 6: insert_file).
+
+    Line numbers are 1-based, like the module spec. ``insert_line`` alone means
+    "insert after this line" (0 = at the top). Adding ``end_line`` turns the
+    call into a range replacement of lines ``insert_line..end_line`` inclusive.
+    """
+
+    def __init__(self, workspace: pathlib.Path):
+        super().__init__(workspace)
+        self.cfg_max_text_chars = 2000000
+
+    def settings_schema(self) -> SettingsSchema | None:
+        return SettingsSchema(
+            component_id=self.tool_id,
+            component_type="tool",
+            title=self.name,
+            fields=[
+                SettingField(key="max_text_chars", label="Max inserted text length", type=SettingType.INT, default=2000000, minimum=0, maximum=10000000),
+            ],
+        )
+
+    def apply_settings(self, values: dict) -> None:
+        if values and "max_text_chars" in values:
+            self.cfg_max_text_chars = int(values["max_text_chars"])
+
+    @property
+    def tool_id(self) -> str:
+        return "fs_insert_file"
+
+    @property
+    def name(self) -> str:
+        return "insert_file"
+
+    @property
+    def description(self) -> str:
+        return (
+            "Insert text into a file by line number. Without end_line the text is inserted "
+            "after line insert_line (0 = top). With end_line, lines insert_line..end_line "
+            "(1-based, inclusive) are replaced by the text."
+        )
+
+    @property
+    def input_schema(self) -> Dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "File to change."},
+                "insert_line": {"type": "integer", "default": 0, "description": "0 = insert at the top; N = insert after line N."},
+                "text": {"type": "string", "description": "Text to insert (may contain newlines)."},
+                "end_line": {"type": "integer", "description": "When set, lines insert_line..end_line are replaced."},
+            },
+            "required": ["path", "text"],
+        }
+
+    async def execute(self, arguments: Dict[str, Any], context: Any) -> ToolResult:
+        call_id = arguments.get("tool_call_id", "unknown")
+        try:
+            path = self._safe_path(arguments["path"], must_exist=True)
+            if not path.is_file():
+                return self._create_error_result(call_id, f"Not a file: {arguments['path']}", "FS_ERROR")
+            text_val = arguments.get("text")
+            if text_val is None:
+                return self._create_error_result(call_id, "text is required", "INVALID_ARGS")
+            text_val = str(text_val)
+            if len(text_val) > self.cfg_max_text_chars:
+                return self._create_error_result(call_id, "inserted text is too long", "FS_LIMIT")
+            insert_line = int(arguments.get("insert_line", 0) or 0)
+            end_line = arguments.get("end_line")
+            end_line = None if end_line is None else int(end_line)
+            if insert_line < 0:
+                return self._create_error_result(call_id, "insert_line must be >= 0", "FS_ARG")
+            try:
+                content = path.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                return self._create_error_result(
+                    call_id, f"{arguments['path']} is not valid UTF-8 text; insert_file works on text files only", "FS_ERROR"
+                )
+            lines = content.split("\n")
+            new_block = text_val.split("\n") if text_val != "" else []
+            if end_line is None:
+                if insert_line > len(lines):
+                    return self._create_error_result(
+                        call_id, f"insert_line {insert_line} exceeds the file length ({len(lines)} lines)", "FS_ARG"
+                    )
+                new_lines = lines[:insert_line] + new_block + lines[insert_line:]
+            else:
+                if not (1 <= insert_line <= end_line <= len(lines)):
+                    return self._create_error_result(
+                        call_id,
+                        f"require 1 <= insert_line <= end_line <= file length ({len(lines)} lines)",
+                        "FS_ARG",
+                    )
+                new_lines = lines[: insert_line - 1] + new_block + lines[end_line:]
+            updated = "\n".join(new_lines)
+            self._admit(path, updated)
+            path.write_text(updated, encoding="utf-8")
+            return ToolResult(
+                tool_call_id=call_id,
+                tool_id=self.tool_id,
+                status="success",
+                output={
+                    "mode": "replace_range" if end_line is not None else "insert",
+                    "insert_line": insert_line,
+                    "end_line": end_line,
+                    "lines_before": len(lines),
+                    "lines_after": len(new_lines),
+                },
+                human_readable=(
+                    f"insert_file: {arguments['path']} lines {len(lines)} -> {len(new_lines)}"
+                    + (f" (replaced lines {insert_line}..{end_line})" if end_line is not None else f" (inserted after line {insert_line})")
+                ),
+            )
+        except Exception as e:
+            return self._create_error_result(call_id, str(e), "FS_ERROR")
 
 
 class ZipTool(FileSystemToolBase):
@@ -1874,6 +2340,8 @@ class FileSystemTools:
             ListDirectoryTool(self.workspace),
             GetFileInfoTool(self.workspace),
             SearchCodeTool(self.workspace),
+            ReplaceCodeTool(self.workspace),
+            InsertFileTool(self.workspace),
             ViewImageTool(self.workspace),
             ZipTool(self.workspace),
             UnzipTool(self.workspace),

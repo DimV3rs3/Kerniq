@@ -10,9 +10,8 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
-# Display name -> instruction fragment for system prompt
 RESPONSE_LANGUAGES = {
     "auto": "Auto (match the user)",
     "en": "English",
@@ -84,6 +83,11 @@ class AgentRuntimeSettings(BaseModel):
     allow_elevated: bool = False
     # Desktop only. True keeps the private venv on PATH. False uses the host PATH.
     use_venv: bool = True
+    # Off: every public web address can be shown. On: allow or deny the list below.
+    site_filter_enabled: bool = False
+    # deny hides the list. allow shows only the list.
+    site_filter_mode: str = "deny"
+    site_filter_hosts: str = ""
 
 
 class ApiModelSettings(BaseModel):
@@ -151,6 +155,14 @@ class ChatSettings(BaseModel):
     generate_chat_title: bool = False
 
 
+def _percent(value: Any, low: int, high: int, default: int) -> int:
+    try:
+        number = int(round(float(value) / 10.0) * 10)
+    except (TypeError, ValueError):
+        return default
+    return min(high, max(low, number))
+
+
 class InterfaceSettings(BaseModel):
     """Look of the local UI. Stored in the project, not in the browser."""
 
@@ -169,6 +181,31 @@ class InterfaceSettings(BaseModel):
     # warm | auto | cold. Ignored while tint_on is false (neutral, no hue).
     tint: str = "warm"
     tint_on: bool = True
+    # Whole interface, percent. 100 is the normal size.
+    ui_scale: int = 100
+    # Code field, percent of the interface size. 100 matches the interface.
+    code_scale: int = 100
+
+    @field_validator("ui_scale", mode="before")
+    @classmethod
+    def _ui_scale(cls, value: Any) -> int:
+        return _percent(value, 70, 160, 100)
+
+    @field_validator("code_scale", mode="before")
+    @classmethod
+    def _code_scale(cls, value: Any) -> int:
+        return _percent(value, 60, 220, 100)
+
+
+class MemorySettings(BaseModel):
+    """Настройки памяти: кросс-чат и пользовательская."""
+    cross_chat: dict = Field(default_factory=lambda: {
+        "enabled": False,
+        "full_access_level": 1,
+    })
+    user: dict = Field(default_factory=lambda: {
+        "enabled": False,
+    })
 
 
 class UiSettings(BaseModel):
@@ -178,6 +215,7 @@ class UiSettings(BaseModel):
     api: ApiModelSettings = Field(default_factory=ApiModelSettings)
     prompt: SystemPromptSettings = Field(default_factory=SystemPromptSettings)
     interface: InterfaceSettings = Field(default_factory=InterfaceSettings)
+    memory: MemorySettings = Field(default_factory=MemorySettings)
 
 
 class UiSettingsStore:
@@ -191,8 +229,22 @@ class UiSettingsStore:
     def load(self) -> UiSettings:
         if self._cache is not None:
             return self._cache
+        from Kerniq.storage.binding import active, read_state_document, write_state_document
         from .file import read_settings_file, settings_path
         from .secrets import open_settings, token_is_plaintext
+
+        if active(self.state_dir):
+            raw = read_state_document(self.state_dir, "settings.json") or {}
+            needs_seal = token_is_plaintext(raw)
+            raw = open_settings(self.state_dir, raw)
+            try:
+                self._cache = UiSettings.model_validate(raw) if raw else UiSettings()
+            except Exception:
+                self._cache = UiSettings()
+            known = self._cache.model_dump()
+            if needs_seal or any(key not in raw for key in known):
+                self.save()
+            return self._cache
         path = settings_path(self.state_dir)
         if not path.parent.is_dir():
             self._cache = UiSettings()
@@ -211,19 +263,33 @@ class UiSettingsStore:
         return self._cache
 
     def save(self, settings: Optional[UiSettings] = None) -> UiSettings:
+        from Kerniq.storage.binding import active, write_state_document
         from .file import read_settings_file, write_settings_file
         from .secrets import open_settings, seal_settings
+
         if settings is not None:
             self._cache = settings
         if self._cache is None:
             self._cache = UiSettings()
-        raw = open_settings(self.state_dir, read_settings_file(self.state_dir))
+        if active(self.state_dir):
+            from Kerniq.storage.binding import read_state_document
+
+            raw = open_settings(self.state_dir, read_state_document(self.state_dir, "settings.json") or {})
+        else:
+            raw = open_settings(self.state_dir, read_settings_file(self.state_dir))
         dumped = self._cache.model_dump()
         for key in list(raw):
             if key not in dumped:
                 raw.pop(key, None)
         raw.update(dumped)
-        write_settings_file(self.state_dir, seal_settings(self.state_dir, raw))
+        sealed = seal_settings(self.state_dir, raw)
+        if active(self.state_dir):
+            write_state_document(self.state_dir, "settings.json", sealed)
+            from .secrets import sign_critical
+
+            sign_critical(self.state_dir, sealed)
+            return self._cache
+        write_settings_file(self.state_dir, sealed)
         return self._cache
 
     def update(self, patch: Dict[str, Any]) -> UiSettings:

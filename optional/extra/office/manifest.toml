@@ -1,0 +1,20 @@
+# Kerniq plugin manifest - unified format (Kerniq 0.1.12+).
+# All Kerniq plugins are developed by DimVerse with Kerniq.
+
+
+plugin_id = "office"
+name = "Office"
+version = "0.1.3"
+api_version = "1.0"
+manifest_version = "1.0"
+entry_point = "main.PluginImpl"
+description = "Creates and edits Word, Excel, PowerPoint, and LibreOffice documents. Tables, styles, and fonts stay structured."
+author = "DimVerse with Kerniq"
+license = "MIT"
+kerniq_version = ">=0.1.0"
+capabilities = ["tools"]
+permissions = []
+dependencies = []
+
+[tools]
+expose_to_agent = true

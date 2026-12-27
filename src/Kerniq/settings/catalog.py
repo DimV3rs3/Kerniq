@@ -16,6 +16,9 @@ CORE_SETTINGS: tuple[tuple[str, str, str, str], ...] = (
     ("agent", "s-host-freedom", "Host freedom", "Real paths and privileged commands. Developer mode, venv off"),
     ("agent", "s-allow-elevated", "Allow elevated actions", "Restart as administrator on Windows"),
     ("agent", "s-leave-venv", "Virtual environment", "Sandbox for shell commands. Off shows programs installed on this computer"),
+    ("agent", "s-site-filter", "Filter sites", "Hide or allow web addresses before the model sees them"),
+    ("agent", "s-site-filter-mode", "Site list mode", "Block the list, or allow only the list"),
+    ("agent", "s-site-filter-hosts", "Domains and addresses", "One domain or IP per line. A domain includes its subdomains. An empty allow list blocks every web address."),
     ("api", "s-provider", "Provider", "Which model service to call"),
     ("api", "s-base-url", "Base URL", "API address"),
     ("api", "s-api-token", "API token", "Key for the provider"),
@@ -49,6 +52,8 @@ CORE_SETTINGS: tuple[tuple[str, str, str, str], ...] = (
     ("interface", "seg-theme", "Colour theme", "Dark, light, or match the computer"),
     ("interface", "seg-layout", "Workspace layout", "Editor and chat, or agent only"),
     ("interface", "s-agent-chat-full", "Full width chat", "Agent conversation width"),
+    ("interface", "ui-scale", "Interface scale", "Size of the whole interface"),
+    ("interface", "code-scale", "Code scale", "Size of the code field"),
     ("interface", "seg-motion", "Animations", "Motion in the interface"),
     ("interface", "ui-blur", "Background blur", "Dialogs blur the page"),
     ("interface", "ui-lang", "Interface language", "Language of Kerniq itself"),
@@ -63,6 +68,10 @@ CORE_SETTINGS: tuple[tuple[str, str, str, str], ...] = (
     ("plugins", "plugin-repo", "Install a plugin", "Search or paste owner/repo"),
     ("plugins", "s-show-hidden-plugins", "Show hidden plugins", "Plugins that are not listed"),
     ("tools", "s-tools-list", "Tools", "Turn tools on and set their options"),
+    # Memory settings
+    ("memory", "s-memory-cross-chat", "Память между чатами", "Включить кросс-чатовую память и инструменты"),
+    ("memory", "s-memory-cross-chat-level", "Уровень доступа к чатам", "1 = только сводки, 2 = сводки + сообщения, 3 = полный доступ"),
+    ("memory", "s-memory-user", "Память о пользователе", "Включить память о предпочтениях и требованиях пользователя"),
 )
 
 _TAB_LABEL = {
@@ -91,6 +100,7 @@ def _plugin_rows() -> list[dict[str, str]]:
     rows: list[dict[str, str]] = []
     try:
         import importlib.util
+        import sys
         import tomllib
         from pathlib import Path
 
@@ -119,6 +129,9 @@ def _plugin_rows() -> list[dict[str, str]]:
                 if spec is None or spec.loader is None:
                     continue
                 module = importlib.util.module_from_spec(spec)
+                # dataclasses resolve ``cls.__module__`` through sys.modules, so
+                # register the module before exec.
+                sys.modules[name] = module
                 spec.loader.exec_module(module)
                 cls = getattr(module, "PluginImpl", None)
                 if cls is None:

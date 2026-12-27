@@ -168,7 +168,7 @@ def test_plugin_setting_rejects_a_bad_value_and_keeps_a_good_one():
 
 
 def test_console_set_writes_server_mode_and_refuses_a_bad_port(tmp_path):
-    plugins = Path(__file__).resolve().parents[2] / "plugins"
+    plugins = Path(__file__).resolve().parents[2] / "optional" / "base"
     code, lines = apply_named_settings(tmp_path, "plugin_web_ui", [("port", "nope")], [plugins])
     assert code == 1
     assert any("port" in line for line in lines)
@@ -185,7 +185,7 @@ def test_console_set_writes_server_mode_and_refuses_a_bad_port(tmp_path):
 
 
 def test_ui_binds_the_saved_public_host(tmp_path, monkeypatch):
-    ui_path = Path(__file__).resolve().parents[2] / "plugins" / "web_ui" / "main.py"
+    ui_path = Path(__file__).resolve().parents[2] / "optional" / "base" / "web_ui" / "main.py"
     spec = importlib.util.spec_from_file_location("kerniq_web_ui_bind", ui_path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -247,7 +247,7 @@ def test_ui_binds_the_saved_public_host(tmp_path, monkeypatch):
 
 
 def test_ui_identify_records_the_request_user():
-    ui_path = Path(__file__).resolve().parents[2] / "plugins" / "web_ui" / "main.py"
+    ui_path = Path(__file__).resolve().parents[2] / "optional" / "base" / "web_ui" / "main.py"
     spec = importlib.util.spec_from_file_location("kerniq_web_ui_identify", ui_path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)

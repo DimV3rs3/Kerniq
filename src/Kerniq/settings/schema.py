@@ -55,7 +55,7 @@ class ToolsConfigSettings(BaseModel):
 
 
 class MCPSettings(BaseModel):
-    enabled: bool = False
+    enabled: bool = True
     servers: List[Dict[str, Any]] = Field(default_factory=list)
     published_tools: List[str] = Field(default_factory=list)
 
@@ -81,6 +81,17 @@ class ServerSettings(BaseModel):
     database_url: str = ""
 
 
+class MemorySettings(BaseModel):
+    """Настройки памяти: кросс-чат и пользовательская."""
+    cross_chat: dict = Field(default_factory=lambda: {
+        "enabled": False,
+        "full_access_level": 1,
+    })
+    user: dict = Field(default_factory=lambda: {
+        "enabled": False,
+    })
+
+
 class PlatformConfig(BaseModel):
     application: ApplicationSettings = Field(default_factory=ApplicationSettings)
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
@@ -92,10 +103,11 @@ class PlatformConfig(BaseModel):
     storage: StorageSettings = Field(default_factory=StorageSettings)
     ui: UISettings = Field(default_factory=UISettings)
     server: ServerSettings = Field(default_factory=ServerSettings)
+    memory: MemorySettings = Field(default_factory=MemorySettings)
 
     @field_validator(
         "application", "logging", "runtime", "models", "security",
-        "tools", "mcp", "storage", "ui", "server", mode="before",
+        "tools", "mcp", "storage", "ui", "server", "memory", mode="before",
     )
     @classmethod
     def validate_section(cls, v: Any) -> Any:

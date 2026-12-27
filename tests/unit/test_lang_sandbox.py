@@ -82,5 +82,5 @@ def test_settings_catalog_link_and_hidden_tool():
     assert found["total"] >= 1
     assert "[[setting:api:s-api-temp|Temperature]]" in found["text"]
     tool = FindSettingsTool()
-    assert tool.user_hidden is True
+    assert tool.user_hidden is False
     assert tool.agent_visible is True

@@ -1,0 +1,20 @@
+# Kerniq plugin manifest - unified format (Kerniq 0.1.12+).
+# All Kerniq plugins are developed by DimVerse with Kerniq.
+
+
+plugin_id = "computer_interaction"
+name = "Computer Interaction Engine"
+version = "0.7.2"
+api_version = "1.0"
+manifest_version = "1.0"
+entry_point = "main.PluginImpl"
+description = "CIE: second execution kernel for Kerniq. Desktop/window control via Win32 (mouse, keyboard, clipboard, processes, windows), screenshot capture, sessions, security policies, emergency stop, MCP tools."
+author = "DimVerse with Kerniq"
+license = "MIT"
+kerniq_version = ">=0.1.0"
+capabilities = ["tools"]
+permissions = ["screen.read", "input.control", "clipboard.access", "process.control", "window.control"]
+dependencies = []
+
+[tools]
+expose_to_agent = true

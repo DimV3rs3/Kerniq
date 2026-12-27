@@ -640,3 +640,196 @@ def maintain() -> None:
     logger.warning("Kerniq installed an update and is restarting.")
     _wait_until_idle()
     _reexec()
+
+
+def apply_plugin_release(row: dict) -> tuple[bool, str]:
+    """Install one newer plugin release. ``row`` is a ``check_updates`` record."""
+    from Kerniq.plugins.distribution import _folder_for, install_tree, plugins_root
+
+    pid = str(row.get("plugin_id") or row.get("name") or "")
+    remote = str(row.get("remote") or "").strip()
+    repo = str(row.get("repo") or "").strip()
+    if not pid:
+        return False, "Plugin id is missing."
+    if not remote:
+        return False, f"{pid}: no release to install."
+    root = plugins_root()
+    folder = _folder_for(pid, root)
+    if folder is None:
+        return False, f"{pid}: not installed."
+    github = repo.count("/") == 1 and not repo.startswith(("/", ".")) and "\\" not in repo
+    if github:
+        ok = _apply_plugin_zip(
+            {"repo": repo, "folder": folder, "plugin_id": pid, "version": str(row.get("version") or "")},
+            remote,
+        )
+        if not ok:
+            return False, f"{pid}: update failed."
+        return True, f"{pid}: updated to {remote}."
+    result = install_tree(repo, force=True, plugins_dir=root)
+    if not result.get("ok"):
+        return False, f"{pid}: {result.get('error') or 'update failed.'}"
+    return True, str(result.get("message") or f"{pid}: updated.")
+
+
+def restart_running_ui() -> str:
+    """Stop a running Web UI and start it again. A stopped UI is not started."""
+    import subprocess
+    import sys
+
+    from Kerniq.devtools.paths import find_project_root
+    from Kerniq.devtools.uninstall import _stop_ui_processes
+
+    report = _stop_ui_processes(find_project_root())
+    stopped = [line for line in report if line.startswith("stopped") or line.startswith("killed")]
+    if not stopped:
+        return "Updated. Start Kerniq again to load it."
+    env = os.environ.copy()
+    env["KERNIQ_UPDATING"] = "1"
+    subprocess.Popen(
+        [sys.executable, "-m", "Kerniq", "plugins", "ui"],
+        env=env,
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return "Updated. Kerniq is restarting."
+
+
+def _package_line(row: dict) -> str:
+    name = row.get("name") or "?"
+    if row.get("error") and not row.get("update"):
+        return f"{name}: {row['error']}"
+    if row.get("update"):
+        return f"{name}: {row.get('local') or '?'} -> {row.get('remote') or '?'}"
+    return f"{name}: {row.get('note') or 'up to date'}"
+
+
+def _plugin_wanted(row: dict, plugin: str) -> bool:
+    key = plugin.strip().lower().replace("-", "_")
+    names = {
+        str(row.get("plugin_id") or "").lower().replace("-", "_"),
+        str(row.get("name") or "").lower().replace("-", "_"),
+        str(row.get("plugin_id") or "").lower().replace("-", "_").removeprefix("plugin_"),
+    }
+    return key in names
+
+
+async def gather_packages(*, repo: str, plugin: str | None, all_targets: bool) -> tuple[list[dict], str]:
+    """Kerniq first, then plugins. ``plugin`` limits the list to one plugin."""
+    rows: list[dict] = []
+    if not plugin:
+        info = await check_for_update(repo=repo or DEFAULT_REPO)
+        if info.error == "auth" and not info.remote_version:
+            return [], info.message
+        rows.append({
+            "target": "kerniq",
+            "name": "Kerniq",
+            "local": info.local_version,
+            "remote": info.remote_version or "",
+            "update": bool(info.is_newer),
+            "error": "" if info.remote_version or not info.error else info.message,
+            "note": "up to date" if info.remote_version and not info.is_newer else (info.message if not info.is_newer else ""),
+            "repo": repo or DEFAULT_REPO,
+        })
+    if plugin or all_targets:
+        from Kerniq.plugins.distribution import check_updates
+
+        found = check_updates()
+        if plugin:
+            found = [row for row in found if _plugin_wanted(row, plugin)]
+            if not found:
+                return [], f"Plugin not found: {plugin}"
+        for row in found:
+            rows.append({
+                "target": "plugin",
+                "name": str(row.get("plugin_id") or row.get("name") or "?"),
+                "plugin_id": str(row.get("plugin_id") or ""),
+                "local": str(row.get("version") or ""),
+                "remote": str(row.get("remote") or ""),
+                "update": bool(row.get("update")),
+                "error": str(row.get("error") or ""),
+                "note": str(row.get("note") or ""),
+                "repo": str(row.get("repo") or ""),
+                "version": str(row.get("version") or ""),
+            })
+    return rows, ""
+
+
+def _confirmed(yes: bool, is_tty, ask) -> tuple[bool, str]:
+    if yes:
+        return True, ""
+    if not is_tty():
+        return False, "Pass -y to install without a prompt."
+    if ask():
+        return True, ""
+    return False, "Not installed."
+
+
+async def run_packages(
+    *,
+    action: str,
+    yes: bool,
+    all_targets: bool,
+    plugin: str | None,
+    repo: str,
+    strict_check: bool,
+    gather=gather_packages,
+    apply_one=None,
+    restart=restart_running_ui,
+    is_tty=None,
+    ask=None,
+    out=print,
+) -> int:
+    """``update`` only looks. ``upgrade`` installs Kerniq first, then plugins, then restarts.
+
+    ``-y`` skips the question. ``-p`` and ``-a`` are decided by the caller.
+    """
+    import sys
+
+    if is_tty is None:
+        is_tty = sys.stdin.isatty
+    if ask is None:
+        def ask() -> bool:
+            try:
+                answer = input("Install these updates? [y/N] ").strip().lower()
+            except EOFError:
+                return False
+            return answer in {"y", "yes", "д", "да"}
+    if apply_one is None:
+        def apply_one(row: dict) -> tuple[bool, str]:
+            if row.get("target") == "kerniq":
+                return apply_update(repo=str(row.get("repo") or DEFAULT_REPO))
+            return apply_plugin_release(row)
+
+    rows, fatal = await gather(repo=repo, plugin=plugin, all_targets=all_targets)
+    if fatal:
+        out(fatal)
+        return 1
+    for row in rows:
+        out(_package_line(row))
+    if action == "update":
+        if rows and all(row.get("error") and not row.get("remote") for row in rows):
+            return 1
+        if strict_check and any(row.get("update") for row in rows):
+            return 2
+        return 0
+    pending = [row for row in rows if row.get("update")]
+    if not pending:
+        out("Already up to date.")
+        return 0
+    allowed, reason = _confirmed(yes, is_tty, ask)
+    if not allowed:
+        out(reason)
+        return 1 if reason.startswith("Pass -y") else 0
+    failed = False
+    changed = False
+    for row in pending:
+        ok, message = apply_one(row)
+        out(message)
+        changed = changed or ok
+        failed = failed or not ok
+    if changed:
+        out(restart())
+    return 1 if failed else 0

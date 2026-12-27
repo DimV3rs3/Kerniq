@@ -1,5 +1,7 @@
 # Component settings (tools & plugins)
 
+Language: **English** | [Русский](../ru/plugins/settings.md)
+
 ## Model
 
 Each tool/plugin may implement:

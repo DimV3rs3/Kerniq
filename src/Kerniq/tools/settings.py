@@ -31,6 +31,7 @@ class ToolSettings(BaseModel):
     web_search_timeout: float = 20.0
     fetch_url_enabled: bool = True
     fetch_url_timeout: float = 20.0
+    # Characters of cleaned page text, after HTML is removed. Not raw HTML bytes.
     fetch_url_max_bytes: int = 100_000
 
     # Explicit allow/deny by tool name (empty = all registered tools allowed by name)
@@ -50,6 +51,9 @@ class ToolSettings(BaseModel):
             "file_exists",
             "create_directory",
             "get_file_info",
+            "search_code",
+            "replace_code",
+            "insert_file",
         ):
             return self.fs_enabled
         if name == "run_command":

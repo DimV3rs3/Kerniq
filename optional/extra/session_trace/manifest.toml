@@ -1,0 +1,20 @@
+# Kerniq plugin manifest - unified format (Kerniq 0.1.12+).
+# All Kerniq plugins are developed by DimVerse with Kerniq.
+
+
+plugin_id = "session_trace"
+name = "Session trace"
+version = "1.0.0"
+api_version = "1.0"
+manifest_version = "1.0"
+entry_point = "main.PluginImpl"
+description = "Records model calls, tool calls, policy decisions, and background-agent steps to one JSONL file. It does not change Kerniq."
+author = "DimVerse with Kerniq"
+license = "MIT"
+kerniq_version = ">=0.1.0"
+capabilities = []
+permissions = []
+dependencies = []
+
+[tools]
+expose_to_agent = false

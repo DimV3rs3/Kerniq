@@ -1,0 +1,1 @@
+"""Model layer: provider interface, capability registry, router."""

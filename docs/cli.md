@@ -1,5 +1,7 @@
 # Command reference
 
+Language: **English** | [Русский](ru/cli.md)
+
 The console entry point is `kerniq`. After an editable install the same
 commands are `python -m Kerniq ...`. Run `kerniq` or `kerniq --help` to print
 the command list. `kerniq --version` prints the version and exits.
@@ -18,7 +20,7 @@ written. A rejected value is not saved.
 | `KERNIQ_NO_AUTO_UPDATE` | `1`, `true`, or `yes` skips the release check that runs before most commands. |
 | `GITHUB_TOKEN` or `GH_TOKEN` | Raises the GitHub rate limit for `kerniq update` and for plugin search. |
 
-`uninstall`, `remove`, `update`, `server`, `--help`, and `--version` never
+`uninstall`, `remove`, `update`, `upgrade`, `server`, `--help`, and `--version` never
 auto-update. Other commands may apply a newer GitHub release and re-run
 themselves. Settings and `state/` are kept.
 
@@ -34,7 +36,7 @@ report failed.
 
 ## `kerniq config validate`
 
-Loads `config/default.toml` (and any overlay the settings loader applies) and
+Loads `state/platform.toml` (created on first use when it is missing; there is no `config/` directory) and
 prints the default provider, the workspace, and `auto_install_deps`. Any other
 `config` action prints the usage line and exits `1`.
 
@@ -51,7 +53,7 @@ kerniq run --server http://HOST:8765 --api-key KEY --task "Read the project"
 | Flag | Meaning |
 |------|---------|
 | `--task TEXT` | Required. The user goal. |
-| `--workspace PATH` | Workspace for this task. Default is `agent.workspace` in `state/settings.json`, then `workspace_root` in `config/default.toml`. |
+| `--workspace PATH` | Workspace for this task. Default is `agent.workspace` in `state/settings.json`, then `workspace_root` in `state/platform.toml`. |
 | `--provider ID` | Provider id from `kerniq models list`. Omit it to use the saved provider. |
 | `--server URL` | Talk to a Kerniq that is already running, for example `http://10.0.0.8:8765`. Required on another computer. |
 | `--api-key KEY` | API key for `--server`. The key does not replace the address. |
@@ -118,6 +120,8 @@ Toggles that exist out of the box:
 | `web_search_timeout` | 20 |
 | `fetch_url_timeout` | 20 |
 | `fetch_url_max_bytes` | 100000 |
+
+`fetch_url_max_bytes` is a character limit on the cleaned page text, after HTML and ads are removed. It is not the raw download size. Strip ads is a checkbox on `web_search` and `fetch_url`, on by default.
 
 Built-in tool names include `read_file`, `write_file`, `create_file`,
 `edit_file`, `delete_file`, `list_directory`, `create_directory`,
@@ -291,7 +295,7 @@ kerniq mcp install
 | `serve` | MCP server on stdio. Blocks. `--workspace` is the root tools may touch. Default is the configured workspace. |
 | `install` | Writes a portable MCP client config for this machine, and updates LM Studio if it is installed. |
 
-Published tools come from `[mcp] published_tools` in `config/default.toml`.
+Published tools come from `[mcp] published_tools` in `state/platform.toml`.
 
 - An empty list publishes every discovered tool the security policy would run
   without a human. Plugin tools and `update_plan` are never published.
@@ -307,27 +311,46 @@ client does not treat them as errors.
 
 ```bash
 kerniq update
-kerniq update --repo owner/name
-```
-
-Compares this install with the latest GitHub release of `DimV3rs3/Kerniq`
-(or `--repo`). Without `--check`, a newer release is copied onto this
-project. `state/`, `sessions/`, `logs/`, `workspace/`, plugins you installed,
-and language packs that are not in the release stay. Bundled files, including
-`plugins/web_ui/languages/ru.json`, are updated. Restart Kerniq after it
-finishes.
-
-```bash
+kerniq update -a
+kerniq update -p web_ui
 kerniq update --check
 ```
 
+Compares this install with the latest GitHub release. It does not install anything.
+Without `-a` or `-p`, only Kerniq is checked. `-a` checks Kerniq, then installed plugins.
+`-p PLUGIN` checks that one plugin. `-p` and `-a` cannot be used together. `-y` is accepted and changes nothing.
+
+`--repo owner/name` selects the Kerniq repository (default `DimV3rs3/Kerniq`).
+
 | Exit | Meaning |
 |------|---------|
-| `0` | Up to date, or the update was applied. |
-| `2` | `--check` only: a newer release exists and was not installed. |
-| `1` | GitHub refused the request, or the update did not apply. |
+| `0` | The check finished. |
+| `2` | `--check` only: something newer exists and was not installed. |
+| `1` | The check failed, or the named plugin is not installed. |
 
 A private repository needs `GITHUB_TOKEN`.
+
+## `kerniq upgrade`
+
+```bash
+kerniq upgrade
+kerniq upgrade -y
+kerniq upgrade -a -y
+kerniq upgrade -p web_ui -y
+```
+
+Installs what `kerniq update` would have reported. Kerniq is installed before plugins.
+Settings, sessions, logs, the workspace, plugins you added, and language packs that
+are not in the release stay. After a change, a running Web UI is restarted.
+If none is running, start Kerniq again yourself.
+
+Without `-y` the command asks `Install these updates? [y/N]`. On a terminal, Enter means no.
+Without a terminal, pass `-y`. `-p` and `-a` cannot be used together.
+
+| Exit | Meaning |
+|------|---------|
+| `0` | Already up to date, installed, or you answered no. |
+| `1` | Install failed, the plugin is missing, or `-y` is required and was not passed. |
 
 ## `kerniq uninstall`
 
